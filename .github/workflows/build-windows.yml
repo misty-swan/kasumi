@@ -4,9 +4,19 @@ on:
   push:
     branches: ["main"]
     tags: ["v*"]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
   pull_request:
     branches: ["main"]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -21,24 +31,28 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test --workspace
+      - name: Run unit & integration tests
+        run: cargo test --workspace --locked
 
       - name: Build release binary
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked
 
-      - name: Check binary size and package ZIP
+      - name: Check binary size, smoke test, and package ZIP
         shell: pwsh
         run: |
-          $exe = "target\x86_64-pc-windows-msvc\release\kasumi.exe"
+          $exe = "target\release\kasumi.exe"
           $sizeMB = [math]::Round((Get-Item $exe).Length / 1MB, 2)
           Write-Host "Built kasumi.exe ($sizeMB MB)"
+          if ($sizeMB -gt 15) {
+            throw "Binary size $sizeMB MB exceeds the 15 MB performance budget!"
+          }
+
+          & $exe --version
+          & $exe --help | Out-Null
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item $exe dist\kasumi.exe

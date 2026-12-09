@@ -1607,7 +1607,6 @@ dependencies = [
 name = "kasumi"
 version = "0.1.0"
 dependencies = [
- "kasumi-core",
  "kasumi-daemon",
  "kasumi-platform",
  "kasumi-ui",
