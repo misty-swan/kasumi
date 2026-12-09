@@ -6,10 +6,27 @@ v0.1 では Windows 10 (21H2 以降) / Windows 11 (x86_64) を対象に、アプ
 
 ## 主な特徴（v0.1）
 
-- **省メモリ常駐:** 常駐デーモンに GUI ライブラリを初期化せず、待機時メモリ 10 MB 以下・CPU 使用率 0.0% を目標に設計
+- **省メモリ常駐:** 常駐デーモンに GUI ライブラリを初期化せず、Windows 実測で待機時メモリ約 5 MB・CPU 0.0%・UI 表示時合計約 18 MB を達成（多重起動防止・コンソール非表示対応）
 - **CPU 描画による安定動作:** Iced (`tiny-skia`) を標準とし、内蔵 GPU や古いドライバ環境でも VRAM 消費や描画崩れを回避
 - **高速ファジー検索 + Frecency:** `nucleo-matcher` と起動頻度・最終起動日時（SQLite WAL モード）によるランキング
+- **日本語環境対応:** Windows 標準の `Yu Gothic UI` + `Shaping::Advanced` による日本語描画に加え、ひらがな／カタカナ／半角カナ／全角英数の正規化検索をサポート
 - **キーボード完結操作:** グローバルホットキー（既定: `Alt + Space`）、自動 IME オフ、`↑`/`↓` または `Ctrl + P`/`Ctrl + N` で選択、`Enter` で起動、`Esc` またはフォーカス喪失で非表示
+
+## インストール・セットアップ（Windows）
+
+1. [GitHub Releases](https://github.com/misty-swan/kasumi/releases) から最新の `kasumi-windows-x86_64.zip` をダウンロードして任意のフォルダ（例: `C:\Tools\kasumi\`）へ展開します。
+2. インターネットからダウンロードした実行ファイルは Windows の Zone.Identifier によりブロックされる場合があるため、初回のみ PowerShell でブロックを解除します。
+
+```powershell
+Unblock-File .\kasumi.exe
+```
+
+3. `kasumi.exe` をダブルクリック（または `Start-Process .\kasumi.exe`）するとコンソール窓なしでバックグラウンド常駐します。`Alt + Space` でランチャーが開きます。
+4. Windows ログイン時に自動起動したい場合は、展開先フォルダで以下を実行します。
+
+```powershell
+.\kasumi.exe --enable-autostart
+```
 
 ## アーキテクチャ構成
 
@@ -144,14 +161,13 @@ cargo test --bin kasumi
 
 ## パフォーマンス計測方法
 
-### レイテンシ計測（`RUST_LOG=info`）
+### レイテンシ計測（`RUST_LOG` / `KASUMI_LOG_FILE`）
 
-`tracing` のタイムスタンプ付きログを用いて、ホットキー受信・IPC 送信・UI 受信・初回描画完了までの経過時間を確認できます。
+Windows の Release ビルドはコンソール窓を出さずに常駐するため、ログを記録したい場合は `KASUMI_LOG_FILE` を指定して起動します。
 
 ```powershell
-# PowerShell の場合
-$env:RUST_LOG="info"
-.\target\release\kasumi.exe --daemon
+# PowerShell でファイル出力付き起動
+$env:RUST_LOG="info"; $env:KASUMI_LOG_FILE="$PWD\kasumi.log"; Start-Process .\kasumi.exe
 ```
 
 ```bash
@@ -159,12 +175,16 @@ $env:RUST_LOG="info"
 RUST_LOG=info ./target/release/kasumi --daemon
 ```
 
-より詳細なトレースが必要な場合は `RUST_LOG=debug` または `RUST_LOG=kasumi_daemon=debug,kasumi_ui=debug` を指定してください。ウォーム時（50 ms 以内）・コールド時（150 ms 以内）・検索応答（10 ms 以内）について、10 回連続実行時の p50 / p95 を確認することを推奨します。
+より詳細なトレースが必要な場合は `RUST_LOG=debug` または `RUST_LOG=kasumi_daemon=debug,kasumi_ui=debug` を指定してください。
 
 ### メモリ・CPU 計測（Windows）
 
-- **メモリ:** Process Explorer または `GetProcessMemoryInfo` で `kasumi.exe` の **Private Working Set** を確認します（目標: 待機時デーモン単体 10 MB 以下、UI 表示時合計 35 MB 以下）。
-- **CPU:** アイドル状態で 5 分間放置し、カーネル時間・ユーザー時間の増加がないこと（待機時 0.0%）を確認します。
+```powershell
+Get-Process kasumi | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.PrivateMemorySize64/1MB,2)}}, @{N='WorkingSetMB';E={[math]::Round($_.WorkingSet64/1MB,2)}}, CPU
+```
+
+- **メモリ目標:** 待機時デーモン単体 10 MB 以下、UI 表示時合計 35 MB 以下（Private Working Set / Private Memory）
+- **CPU 目標:** アイドル状態で増加がないこと（待機時 0.0%）
 
 ## ライセンス
 

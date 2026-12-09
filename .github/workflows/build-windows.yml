@@ -79,7 +79,13 @@ jobs:
         with:
           name: kasumi-windows-x86_64
 
+      - name: Generate SHA256 checksum
+        run: sha256sum kasumi-windows-x86_64.zip > kasumi-windows-x86_64.zip.sha256
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          files: kasumi-windows-x86_64.zip
+          generate_release_notes: true
+          files: |
+            kasumi-windows-x86_64.zip
+            kasumi-windows-x86_64.zip.sha256
