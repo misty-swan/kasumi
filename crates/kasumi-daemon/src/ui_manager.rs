@@ -200,13 +200,18 @@ impl UiManager {
     }
 
     /// 接続中の UI プロセスへ `DaemonToUi::ConfigUpdated` を通知する。
-    pub async fn notify_config_updated(&self) {
+    pub async fn notify_config_updated(&self, ui_idle_timeout_secs: u64) {
         let tx = {
             let state = self.state.lock().await;
             state.ipc_tx.clone()
         };
         if let Some(tx) = tx {
-            if let Err(err) = tx.send(DaemonToUi::ConfigUpdated).await {
+            if let Err(err) = tx
+                .send(DaemonToUi::ConfigUpdated {
+                    ui_idle_timeout_secs,
+                })
+                .await
+            {
                 tracing::debug!(error = %err, "failed to send ConfigUpdated to UI");
             }
         }

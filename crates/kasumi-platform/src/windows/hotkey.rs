@@ -41,7 +41,7 @@ impl HotkeyHandle for WindowsHotkeyHandle {
         if raw_hwnd != 0 {
             let hwnd = HWND(raw_hwnd as *mut c_void);
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_APP_STOP, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(hwnd, WM_APP_STOP, WPARAM(0), LPARAM(0));
             }
         }
 
@@ -148,9 +148,9 @@ fn run_hotkey_loop(
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            HWND_MESSAGE,
             None,
-            Some(hinstance),
+            hinstance,
             None,
         )
     } {
@@ -163,7 +163,7 @@ fn run_hotkey_loop(
         }
     };
 
-    if let Err(err) = unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID, modifiers, vk) } {
+    if let Err(err) = unsafe { RegisterHotKey(hwnd, HOTKEY_ID, modifiers, vk) } {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -175,7 +175,7 @@ fn run_hotkey_loop(
 
     if ready_tx.send(Ok(hwnd.0 as usize)).is_err() {
         unsafe {
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
             let _ = DestroyWindow(hwnd);
         }
         return;
@@ -207,7 +207,7 @@ fn run_hotkey_loop(
     }
 
     unsafe {
-        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
         let _ = DestroyWindow(hwnd);
     }
 }
