@@ -184,6 +184,12 @@ Get-Process kasumi | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Priva
 - **メモリ目標:** 待機時デーモン単体 10 MB 以下、UI 表示時合計 35 MB 以下（Private Working Set / Private Memory）
 - **CPU 目標:** アイドル状態で増加がないこと（待機時 0.0%）
 
+## コード署名・プライバシー
+
+- **プライバシー:** Kasumi は完全にオフライン・ローカル完結で動作します。テレメトリや利用状況の外部送信は一切行いません。
+- **コード署名ポリシー:** 公式 Windows リリース配布物の署名方針は [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md) を参照してください。
+- **セキュリティ・行動規範:** [SECURITY.md](./SECURITY.md) / [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md)
+
 ## ライセンス
 
-MIT
+[MIT License](./LICENSE)
