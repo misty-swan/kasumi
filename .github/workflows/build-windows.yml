@@ -41,7 +41,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Check binary size, smoke test, and package ZIP
+      - name: Check binary size, smoke test, and package ZIP & Installer
         shell: pwsh
         run: |
           $exe = "target\release\kasumi.exe"
@@ -51,19 +51,43 @@ jobs:
             throw "Binary size $sizeMB MB exceeds the 15 MB performance budget!"
           }
 
-          & $exe --version
+          $verOutput = (& $exe --version | Out-String).Trim()
+          Write-Host "Smoke test --version: $verOutput"
           & $exe --help | Out-Null
 
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item $exe dist\kasumi.exe
-          Copy-Item README.md dist\README.md
-          Compress-Archive -Path dist\* -DestinationPath kasumi-windows-x86_64.zip -Force
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if (-not $version) { $version = "0.1.0" }
+          Write-Host "Packaging Kasumi v$version"
 
-      - name: Upload Windows artifact
+          New-Item -ItemType Directory -Force -Path dist\portable | Out-Null
+          Copy-Item $exe dist\portable\kasumi.exe
+          Copy-Item README.md dist\portable\README.md
+          Compress-Archive -Path dist\portable\* -DestinationPath dist\kasumi-windows-x86_64.zip -Force
+
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) {
+              $iscc = $defaultIscc
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = $defaultIscc
+            }
+          }
+          & $iscc "/DAppVersion=$version" packaging\windows\kasumi.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
+          }
+
+          Get-ChildItem dist\kasumi-setup-x86_64.exe, dist\kasumi-windows-x86_64.zip
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: kasumi-windows-x86_64
-          path: kasumi-windows-x86_64.zip
+          path: |
+            dist/kasumi-setup-x86_64.exe
+            dist/kasumi-windows-x86_64.zip
           retention-days: 30
 
   release:
@@ -74,18 +98,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download Windows artifact
+      - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
           name: kasumi-windows-x86_64
 
-      - name: Generate SHA256 checksum
-        run: sha256sum kasumi-windows-x86_64.zip > kasumi-windows-x86_64.zip.sha256
+      - name: Generate SHA256 checksums
+        run: sha256sum kasumi-setup-x86_64.exe kasumi-windows-x86_64.zip > SHA256SUMS.txt
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
+            kasumi-setup-x86_64.exe
             kasumi-windows-x86_64.zip
-            kasumi-windows-x86_64.zip.sha256
+            SHA256SUMS.txt

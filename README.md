@@ -12,21 +12,19 @@ v0.1 では Windows 10 (21H2 以降) / Windows 11 (x86_64) を対象に、アプ
 - **日本語環境対応:** Windows 標準の `Yu Gothic UI` + `Shaping::Advanced` による日本語描画に加え、ひらがな／カタカナ／半角カナ／全角英数の正規化検索をサポート
 - **キーボード完結操作:** グローバルホットキー（既定: `Alt + Space`）、自動 IME オフ、`↑`/`↓` または `Ctrl + P`/`Ctrl + N` で選択、`Enter` で起動、`Esc` またはフォーカス喪失で非表示
 
-## インストール・セットアップ（Windows）
+## インストール（Windows）
 
-1. [GitHub Releases](https://github.com/misty-swan/kasumi/releases) から最新の `kasumi-windows-x86_64.zip` をダウンロードして任意のフォルダ（例: `C:\Tools\kasumi\`）へ展開します。
-2. インターネットからダウンロードした実行ファイルは Windows の Zone.Identifier によりブロックされる場合があるため、初回のみ PowerShell でブロックを解除します。
+### インストーラー版（推奨）
 
-```powershell
-Unblock-File .\kasumi.exe
-```
+1. [GitHub Releases](https://github.com/misty-swan/kasumi/releases) から **`kasumi-setup-x86_64.exe`** をダウンロードして実行します（管理者権限不要・ユーザー領域 `%LOCALAPPDATA%\Programs\Kasumi` へインストールされます）。
+2. ウィザードに従って進めると、スタートメニュー登録・ログイン時自動起動（既定オン）・インストール後の自動起動まで完了します。`Alt + Space` ですぐに使えます。
+3. アンインストールは Windows の「設定 → アプリ → インストールされているアプリ」から行えます。
 
-3. `kasumi.exe` をダブルクリック（または `Start-Process .\kasumi.exe`）するとコンソール窓なしでバックグラウンド常駐します。`Alt + Space` でランチャーが開きます。
-4. Windows ログイン時に自動起動したい場合は、展開先フォルダで以下を実行します。
+> **注:** 現在は未署名バイナリのため、初回実行時に Windows SmartScreen の警告が表示される場合があります（その場合は「詳細情報 → 実行」を選択してください）。
 
-```powershell
-.\kasumi.exe --enable-autostart
-```
+### ポータブル版（ZIP）
+
+インストールせずに試したい場合は、`kasumi-windows-x86_64.zip` を任意のフォルダへ展開して `kasumi.exe` を実行してください（自動起動を登録する場合は `.\kasumi.exe --enable-autostart`）。
 
 ## アーキテクチャ構成
 
