@@ -77,6 +77,11 @@ pub fn run(config: AppConfig) -> iced::Result {
             decorations: false,
             level: window::Level::AlwaysOnTop,
             exit_on_close_request: false,
+            #[cfg(windows)]
+            platform_specific: window::settings::PlatformSpecific {
+                skip_taskbar: true,
+                ..Default::default()
+            },
             ..window::Settings::default()
         })
         .run_with(move || KasumiApp::new(config))

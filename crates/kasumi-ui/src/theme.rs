@@ -1,6 +1,6 @@
 use iced::theme::Palette;
 use iced::widget::{button, container, scrollable, text_input};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Shadow, Theme};
 
 /// Main window background (`#181A1F`).
 pub const BG_PRIMARY: Color = Color::from_rgb(
@@ -80,6 +80,9 @@ pub fn kasumi_theme() -> Theme {
 }
 
 /// Outer root container framing the borderless launcher window.
+/// Note: Keep `shadow` disabled (`Shadow::default()`) because `iced_tiny_skia`
+/// has a known rendering bug where container shadows paint over the entire
+/// container surface and accumulate across partial redraws.
 pub fn root_container(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BG_PRIMARY)),
@@ -87,13 +90,9 @@ pub fn root_container(_theme: &Theme) -> container::Style {
         border: Border {
             color: BORDER_SUBTLE,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 0.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 12.0,
-        },
+        shadow: Shadow::default(),
     }
 }
 
