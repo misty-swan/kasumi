@@ -6,7 +6,7 @@ use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{self, Key};
 use iced::event;
 use iced::widget::{button, column, container, image, row, scrollable, text, text_input, Space};
-use iced::{window, Alignment, Element, Length, Size, Subscription, Task, Theme};
+use iced::{window, Alignment, Element, Font, Length, Size, Subscription, Task, Theme};
 use kasumi_core::ipc::{DaemonToUi, UiToDaemon};
 use kasumi_core::model::{ExecuteOutcome, IconRef, SearchItem};
 use kasumi_platform::WindowHelper;
@@ -67,9 +67,35 @@ pub struct KasumiApp {
     results_scrollable_id: scrollable::Id,
 }
 
+/// Returns the platform-appropriate default UI font with Japanese glyph coverage.
+///
+/// On Windows 10/11, `"Yu Gothic UI"` is preinstalled and ensures Japanese text
+/// renders cleanly without falling back to tofu (`□`) or Chinese glyph variants.
+pub fn default_ui_font() -> Font {
+    #[cfg(target_os = "windows")]
+    {
+        Font::with_name("Yu Gothic UI")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Font::with_name("Hiragino Sans")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Font::DEFAULT
+    }
+}
+
+/// Creates a `text` widget with `Shaping::Advanced` enabled so CJK characters,
+/// symbols, and Unicode glyphs always use full shaping and system font fallback.
+fn ui_text<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    text(content).shaping(text::Shaping::Advanced)
+}
+
 /// Runs the Kasumi Iced UI application using the `tiny-skia` software renderer.
 pub fn run(config: AppConfig) -> iced::Result {
     iced::application("Kasumi", KasumiApp::update, KasumiApp::view)
+        .default_font(default_ui_font())
         .subscription(KasumiApp::subscription)
         .theme(KasumiApp::theme)
         .window(window::Settings {
@@ -490,7 +516,7 @@ impl KasumiApp {
             } else {
                 "No matching results"
             };
-            container(text(empty_label).size(14).color(theme::TEXT_MUTED))
+            container(ui_text(empty_label).size(14).color(theme::TEXT_MUTED))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -515,7 +541,7 @@ impl KasumiApp {
                         .next()
                         .map(|c| c.to_uppercase().to_string())
                         .unwrap_or_else(|| "?".to_string());
-                    container(text(initial).size(13).color(theme::ACCENT))
+                    container(ui_text(initial).size(13).color(theme::ACCENT))
                         .width(28)
                         .height(28)
                         .center_x(28)
@@ -524,21 +550,21 @@ impl KasumiApp {
                         .into()
                 };
 
-                let mut text_col = column![text(&item.title).size(15).color(theme::TEXT_PRIMARY)]
+                let mut text_col = column![ui_text(&item.title).size(15).color(theme::TEXT_PRIMARY)]
                     .spacing(2)
                     .width(Length::Fill);
 
                 if let Some(subtitle) = &item.subtitle {
                     if !subtitle.is_empty() {
                         text_col = text_col.push(
-                            text(subtitle).size(11).color(theme::TEXT_SECONDARY),
+                            ui_text(subtitle).size(11).color(theme::TEXT_SECONDARY),
                         );
                     }
                 }
 
                 let action_hint: Element<'_, Message> = if is_selected {
                     if let Some(action) = item.actions.first() {
-                        text(&action.label).size(11).color(theme::ACCENT).into()
+                        ui_text(&action.label).size(11).color(theme::ACCENT).into()
                     } else {
                         Space::with_width(0).into()
                     }
@@ -568,9 +594,9 @@ impl KasumiApp {
         };
 
         let footer = row![
-            text("↑/↓ or Ctrl+P/N: Move").size(11).color(theme::TEXT_MUTED),
+            ui_text("↑/↓ or Ctrl+P/N: Move").size(11).color(theme::TEXT_MUTED),
             Space::with_width(Length::Fill),
-            text("Enter: Launch  •  Esc: Hide")
+            ui_text("Enter: Launch  •  Esc: Hide")
                 .size(11)
                 .color(theme::TEXT_MUTED),
         ]
@@ -588,5 +614,21 @@ impl KasumiApp {
             .height(Length::Fill)
             .style(theme::root_container)
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_ui_font_matches_platform() {
+        let font = default_ui_font();
+        #[cfg(target_os = "windows")]
+        assert_eq!(font, Font::with_name("Yu Gothic UI"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(font, Font::with_name("Hiragino Sans"));
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        assert_eq!(font, Font::DEFAULT);
     }
 }

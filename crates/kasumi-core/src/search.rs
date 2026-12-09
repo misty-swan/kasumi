@@ -28,6 +28,8 @@ pub struct SearchEngine {
     matcher: Matcher,
     needle_buf: Vec<char>,
     haystack_buf: Vec<char>,
+    needle_norm_buf: String,
+    haystack_norm_buf: String,
 }
 
 impl Default for SearchEngine {
@@ -43,6 +45,8 @@ impl SearchEngine {
             matcher: Matcher::new(NucleoConfig::DEFAULT),
             needle_buf: Vec::with_capacity(64),
             haystack_buf: Vec::with_capacity(128),
+            needle_norm_buf: String::with_capacity(64),
+            haystack_norm_buf: String::with_capacity(128),
         }
     }
 
@@ -50,8 +54,9 @@ impl SearchEngine {
     ///
     /// - `query.trim()` が空の場合: `usage` に基づく Frecency スコアを返す（未使用なら `0`）。
     /// - クエリがある場合: `app.name`、`app.alt_names`、`exec_path` のファイル名それぞれに対して
-    ///   ファジーマッチを実行し、完全一致・前方一致およびフィールド優先度を考慮した最高スコアに
-    ///   Frecency ボーナスを加算して返す。どのフィールドにも一致しなければ `None` を返す。
+    ///   日本語正規化（全角英数→半角、カタカナ/半角カナ→ひらがな）を施した上でファジーマッチを実行し、
+    ///   完全一致・前方一致およびフィールド優先度を考慮した最高スコアに Frecency ボーナスを加算して返す。
+    ///   どのフィールドにも一致しなければ `None` を返す。
     pub fn score_app(
         &mut self,
         query: &str,
@@ -68,13 +73,19 @@ impl SearchEngine {
             return Some(bonus);
         }
 
+        let norm_query = normalize_for_search(trimmed, &mut self.needle_norm_buf);
+        if norm_query.is_empty() {
+            return Some(bonus);
+        }
+
         self.needle_buf.clear();
-        let needle = Utf32Str::new(trimmed, &mut self.needle_buf);
+        let needle = Utf32Str::new(norm_query, &mut self.needle_buf);
 
         score_app_with_needle(
             &mut self.matcher,
             &mut self.haystack_buf,
-            trimmed,
+            &mut self.haystack_norm_buf,
+            norm_query,
             needle,
             app,
             bonus,
@@ -99,7 +110,8 @@ impl SearchEngine {
         }
 
         let trimmed = query.trim();
-        let mut scored: Vec<(u32, &AppEntry)> = if trimmed.is_empty() {
+        let norm_query = normalize_for_search(trimmed, &mut self.needle_norm_buf);
+        let mut scored: Vec<(u32, &AppEntry)> = if norm_query.is_empty() {
             apps.iter()
                 .map(|app| {
                     let bonus = usage_map.get(&app.id).map_or(0, |u| {
@@ -109,20 +121,27 @@ impl SearchEngine {
                 })
                 .collect()
         } else {
-            // クエリ側の Utf32Str 変換を 1 回だけ行い、全アプリで使い回す
+            // クエリ側の正規化および Utf32Str 変換を 1 回だけ行い、全アプリで使い回す
             self.needle_buf.clear();
-            let needle = Utf32Str::new(trimmed, &mut self.needle_buf);
+            let needle = Utf32Str::new(norm_query, &mut self.needle_buf);
             let matcher = &mut self.matcher;
             let haystack_buf = &mut self.haystack_buf;
+            let haystack_norm_buf = &mut self.haystack_norm_buf;
 
             let mut results = Vec::with_capacity(apps.len().min(ctx.max_results.saturating_mul(4)));
             for app in apps {
                 let bonus = usage_map.get(&app.id).map_or(0, |u| {
                     frecency_bonus(u.launch_count, u.last_used_at, ctx.now_unix)
                 });
-                if let Some(score) =
-                    score_app_with_needle(matcher, haystack_buf, trimmed, needle, app, bonus)
-                {
+                if let Some(score) = score_app_with_needle(
+                    matcher,
+                    haystack_buf,
+                    haystack_norm_buf,
+                    norm_query,
+                    needle,
+                    app,
+                    bonus,
+                ) {
                     results.push((score, app));
                 }
             }
@@ -155,7 +174,8 @@ impl SearchEngine {
 fn score_app_with_needle(
     matcher: &mut Matcher,
     haystack_buf: &mut Vec<char>,
-    trimmed_query: &str,
+    haystack_norm_buf: &mut String,
+    norm_query: &str,
     needle: Utf32Str<'_>,
     app: &AppEntry,
     frecency_bonus: u32,
@@ -166,8 +186,9 @@ fn score_app_with_needle(
     update_best_field_score(
         matcher,
         haystack_buf,
+        haystack_norm_buf,
         &app.name,
-        trimmed_query,
+        norm_query,
         needle,
         NAME_FIELD_BONUS,
         &mut best_match,
@@ -178,8 +199,9 @@ fn score_app_with_needle(
         update_best_field_score(
             matcher,
             haystack_buf,
+            haystack_norm_buf,
             alt,
-            trimmed_query,
+            norm_query,
             needle,
             ALT_NAME_FIELD_BONUS,
             &mut best_match,
@@ -191,8 +213,9 @@ fn score_app_with_needle(
         update_best_field_score(
             matcher,
             haystack_buf,
+            haystack_norm_buf,
             exec_name,
-            trimmed_query,
+            norm_query,
             needle,
             EXEC_NAME_FIELD_BONUS,
             &mut best_match,
@@ -202,25 +225,32 @@ fn score_app_with_needle(
     best_match.map(|score| score.saturating_add(frecency_bonus))
 }
 
-/// 単一フィールドに対してファジーマッチと完全一致・前方一致ボーナスを計算し、`best` を更新する。
+/// 単一フィールドに対して日本語正規化・ファジーマッチ・完全一致/前方一致ボーナスを計算し、`best` を更新する。
+#[allow(clippy::too_many_arguments)]
 fn update_best_field_score(
     matcher: &mut Matcher,
     haystack_buf: &mut Vec<char>,
+    haystack_norm_buf: &mut String,
     raw_text: &str,
-    trimmed_query: &str,
+    norm_query: &str,
     needle: Utf32Str<'_>,
     field_bonus: u32,
     best: &mut Option<u32>,
 ) {
     let text = raw_text.trim();
-    if text.is_empty() || trimmed_query.is_empty() {
+    if text.is_empty() || norm_query.is_empty() {
+        return;
+    }
+
+    let norm_text = normalize_for_search(text, haystack_norm_buf);
+    if norm_text.is_empty() {
         return;
     }
 
     haystack_buf.clear();
-    let haystack = Utf32Str::new(text, haystack_buf);
+    let haystack = Utf32Str::new(norm_text, haystack_buf);
     if let Some(raw_score) = matcher.fuzzy_match(haystack, needle) {
-        let (is_exact, is_prefix) = eq_or_starts_with_ignore_case(text, trimmed_query);
+        let (is_exact, is_prefix) = eq_or_starts_with_ignore_case(norm_text, norm_query);
         let match_bonus = if is_exact {
             EXACT_MATCH_BONUS
         } else if is_prefix {
@@ -233,6 +263,162 @@ fn update_best_field_score(
             .saturating_add(field_bonus);
         *best = Some(best.map_or(total, |prev| prev.max(total)));
     }
+}
+
+/// 日本語環境向けの検索正規化を行う（ASCII のみの場合はコピーせずそのまま返す）。
+///
+/// - 全角スペース（`U+3000`）→ 半角スペース
+/// - 全角英数字・記号（`U+FF01..=U+FF5E`）→ 半角（大文字小文字は camelCase 判定のため保持）
+/// - 全角カタカナ（`ァ`..=`ヶ`）→ ひらがな（`ぁ`..=`ゖ`）
+/// - 半角カタカナ（濁点・半濁点結合、`ｰ` を含む）→ ひらがな / 全角長音符 `ー`
+fn normalize_for_search<'a>(input: &'a str, buf: &'a mut String) -> &'a str {
+    if input.is_ascii() {
+        return input.trim();
+    }
+
+    buf.clear();
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{3000}' => buf.push(' '),
+            '\u{FF01}'..='\u{FF5E}' => {
+                if let Some(ascii) = char::from_u32((c as u32) - 0xFEE0) {
+                    buf.push(ascii);
+                }
+            }
+            // 全角カタカナ (ァ..=ヶ) -> ひらがな (ぁ..=ゖ)
+            '\u{30A1}'..='\u{30F6}' => {
+                if let Some(hira) = char::from_u32((c as u32) - 0x60) {
+                    buf.push(hira);
+                }
+            }
+            // 半角カタカナ -> ひらがな / 長音符（濁点・半濁点結合に対応）
+            '\u{FF66}'..='\u{FF9F}' => {
+                let next = chars.peek().copied();
+                let (mapped, consumed_mark) = halfwidth_kana_to_hiragana(c, next);
+                if consumed_mark {
+                    chars.next();
+                }
+                buf.push(mapped);
+            }
+            _ => buf.push(c),
+        }
+    }
+
+    buf.trim()
+}
+
+/// 半角カタカナ1文字（および後続の半角濁点 `ﾞ` / 半濁点 `ﾟ`）をひらがなへ変換する。
+fn halfwidth_kana_to_hiragana(c: char, next: Option<char>) -> (char, bool) {
+    let is_dakuten = next == Some('\u{FF9E}');
+    let is_handakuten = next == Some('\u{FF9F}');
+
+    if is_dakuten {
+        let voiced = match c {
+            'ｳ' => Some('ゔ'),
+            'ｶ' => Some('が'),
+            'ｷ' => Some('ぎ'),
+            'ｸ' => Some('ぐ'),
+            'ｹ' => Some('げ'),
+            'ｺ' => Some('ご'),
+            'ｻ' => Some('ざ'),
+            'ｼ' => Some('じ'),
+            'ｽ' => Some('ず'),
+            'ｾ' => Some('ぜ'),
+            'ｿ' => Some('ぞ'),
+            'ﾀ' => Some('だ'),
+            'ﾁ' => Some('ぢ'),
+            'ﾂ' => Some('づ'),
+            'ﾃ' => Some('で'),
+            'ﾄ' => Some('ど'),
+            'ﾊ' => Some('ば'),
+            'ﾋ' => Some('び'),
+            'ﾌ' => Some('ぶ'),
+            'ﾍ' => Some('べ'),
+            'ﾎ' => Some('ぼ'),
+            _ => None,
+        };
+        if let Some(v) = voiced {
+            return (v, true);
+        }
+    }
+
+    if is_handakuten {
+        let semi_voiced = match c {
+            'ﾊ' => Some('ぱ'),
+            'ﾋ' => Some('ぴ'),
+            'ﾌ' => Some('ぷ'),
+            'ﾍ' => Some('ぺ'),
+            'ﾎ' => Some('ぽ'),
+            _ => None,
+        };
+        if let Some(sv) = semi_voiced {
+            return (sv, true);
+        }
+    }
+
+    let base = match c {
+        'ｦ' => 'を',
+        'ｧ' => 'ぁ',
+        'ｨ' => 'ぃ',
+        'ｩ' => 'ぅ',
+        'ｪ' => 'ぇ',
+        'ｫ' => 'ぉ',
+        'ｬ' => 'ゃ',
+        'ｭ' => 'ゅ',
+        'ｮ' => 'ょ',
+        'ｯ' => 'っ',
+        'ｰ' => 'ー',
+        'ｱ' => 'あ',
+        'ｲ' => 'い',
+        'ｳ' => 'う',
+        'ｴ' => 'え',
+        'ｵ' => 'お',
+        'ｶ' => 'か',
+        'ｷ' => 'き',
+        'ｸ' => 'く',
+        'ｹ' => 'け',
+        'ｺ' => 'こ',
+        'ｻ' => 'さ',
+        'ｼ' => 'し',
+        'ｽ' => 'す',
+        'ｾ' => 'せ',
+        'ｿ' => 'そ',
+        'ﾀ' => 'た',
+        'ﾁ' => 'ち',
+        'ﾂ' => 'つ',
+        'ﾃ' => 'て',
+        'ﾄ' => 'と',
+        'ﾅ' => 'な',
+        'ﾆ' => 'に',
+        'ﾇ' => 'ぬ',
+        'ﾈ' => 'ね',
+        'ﾉ' => 'の',
+        'ﾊ' => 'は',
+        'ﾋ' => 'ひ',
+        'ﾌ' => 'ふ',
+        'ﾍ' => 'へ',
+        'ﾎ' => 'ほ',
+        'ﾏ' => 'ま',
+        'ﾐ' => 'み',
+        'ﾑ' => 'む',
+        'ﾒ' => 'め',
+        'ﾓ' => 'も',
+        'ﾔ' => 'や',
+        'ﾕ' => 'ゆ',
+        'ﾖ' => 'よ',
+        'ﾗ' => 'ら',
+        'ﾘ' => 'り',
+        'ﾙ' => 'る',
+        'ﾚ' => 'れ',
+        'ﾛ' => 'ろ',
+        'ﾜ' => 'わ',
+        'ﾝ' => 'ん',
+        'ﾞ' => '゛',
+        'ﾟ' => '゜',
+        other => other,
+    };
+    (base, false)
 }
 
 /// 実行ファイルパスからファイル名部分を抽出する（Windows の `\` 区切りにも対応）。
@@ -672,5 +858,66 @@ mod tests {
             );
             assert!(results.len() <= context.max_results);
         }
+    }
+
+    #[test]
+    fn japanese_kana_and_fullwidth_normalization_matches() {
+        let mut engine = SearchEngine::new();
+        let apps = vec![
+            make_store_app(
+                "terminal",
+                "ターミナル",
+                &["Windows Terminal", "wt"],
+                "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+            ),
+            make_store_app(
+                "discord",
+                "ディスコード",
+                &["Discord"],
+                "Discord.Discord!App",
+            ),
+            make_win32_app(
+                "vscode",
+                "Visual Studio Code",
+                &[],
+                r"C:\Programs\VSCode\Code.exe",
+                None,
+            ),
+            make_win32_app(
+                "memo",
+                "めもちょう",
+                &[],
+                r"C:\Windows\notepad.exe",
+                None,
+            ),
+        ];
+
+        // ひらがな -> カタカナ（完全一致としてトップ）
+        let r1 = engine.search_apps("たーみなる", &apps, &HashMap::new(), &ctx(10), Path::new("/icons"));
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].id, "terminal");
+
+        // カタカナ -> ひらがな
+        let r2 = engine.search_apps("メモチョウ", &apps, &HashMap::new(), &ctx(10), Path::new("/icons"));
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].id, "memo");
+
+        // 半角カタカナ（濁点・長音符含む） -> 全角カタカナ
+        let r3 = engine.search_apps("ﾀｰﾐﾅﾙ", &apps, &HashMap::new(), &ctx(10), Path::new("/icons"));
+        assert_eq!(r3.len(), 1);
+        assert_eq!(r3[0].id, "terminal");
+
+        let r4 = engine.search_apps("ﾃﾞｨｽｺｰﾄﾞ", &apps, &HashMap::new(), &ctx(10), Path::new("/icons"));
+        assert_eq!(r4.len(), 1);
+        assert_eq!(r4[0].id, "discord");
+
+        // 全角英数・全角スペース -> 半角英数アプリ
+        let r5 = engine.search_apps("ｖｓ　ｃｏｄｅ", &apps, &HashMap::new(), &ctx(10), Path::new("/icons"));
+        assert_eq!(r5.len(), 1);
+        assert_eq!(r5[0].id, "vscode");
+
+        // 全角スペースのみのクエリは空クエリ扱い
+        let r6 = engine.search_apps("　　", &apps, &HashMap::new(), &ctx(10), Path::new("/icons"));
+        assert_eq!(r6.len(), 4);
     }
 }
