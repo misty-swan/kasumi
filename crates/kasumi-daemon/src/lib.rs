@@ -12,6 +12,7 @@ pub mod provider;
 pub mod ui_manager;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,7 +33,19 @@ use crate::ipc_server::IpcServer;
 use crate::provider::AppProvider;
 use crate::ui_manager::UiManager;
 
-const RESCAN_DEBOUNCE: Duration = Duration::from_millis(500);
+/// ファイル監視イベントをまとめるデバウンス待機時間（連続イベント収束待ち）。
+const RESCAN_DEBOUNCE: Duration = Duration::from_millis(750);
+/// 連続イベントが止まらない場合でも再スキャンを実行する最大待機上限。
+const MAX_RESCAN_DEBOUNCE: Duration = Duration::from_secs(3);
+
+/// スキャン実行中フラグをスコープ終了時に確実に解除する RAII ガード。
+struct FlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// 常駐デーモンを起動し、`Ctrl+C` シグナルを受信するまで稼働させる。
 pub async fn run_daemon(
@@ -97,20 +110,9 @@ pub async fn run_daemon(
     ));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let scan_in_progress = Arc::new(AtomicBool::new(false));
 
-    // 4. バックグラウンドで初回アプリスキャン＋アイコンキャッシュ生成を開始
-    {
-        let scanner = Arc::clone(&scanner);
-        let db = Arc::clone(&db);
-        let app_provider = Arc::clone(&app_provider);
-        let icon_cache = Arc::clone(&icon_cache);
-        let config_clone = config.clone();
-        tokio::spawn(async move {
-            rescan_and_sync(&scanner, &db, &app_provider, &icon_cache, &config_clone).await;
-        });
-    }
-
-    // 5. FileWatcher によるスタートメニュー等の差分監視（デバウンス付き）
+    // 4. FileWatcher によるスタートメニュー等の差分監視（デバウンス＋多重実行防止付き）
     let (rescan_tx, mut rescan_rx) = mpsc::channel::<()>(1);
     let watch_dirs = scanner.watch_dirs(&config.extra_scan_dirs);
     let _file_watcher = match FileWatcher::start_watching(
@@ -132,14 +134,32 @@ pub async fn run_daemon(
         }
     };
 
+    // 5. バックグラウンドで初回スキャンを実行し、完了後に起動直後の監視ノイズを破棄してから監視ループへ移行
     let rescan_task = {
         let scanner = Arc::clone(&scanner);
         let db = Arc::clone(&db);
         let app_provider = Arc::clone(&app_provider);
         let icon_cache = Arc::clone(&icon_cache);
         let config_clone = config.clone();
+        let scan_in_progress = Arc::clone(&scan_in_progress);
         let mut shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
+            if !*shutdown_rx.borrow() {
+                rescan_and_sync(
+                    &scanner,
+                    &db,
+                    &app_provider,
+                    &icon_cache,
+                    &config_clone,
+                    &scan_in_progress,
+                    &mut shutdown_rx,
+                )
+                .await;
+            }
+
+            // 起動直後・初回スキャン中に溜まった監視イベントは重複実行の原因になるため破棄
+            while rescan_rx.try_recv().is_ok() {}
+
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
@@ -151,14 +171,56 @@ pub async fn run_daemon(
                         if event.is_none() {
                             break;
                         }
-                        // 短時間に連続したファイル変更イベントをまとめる
-                        tokio::time::sleep(RESCAN_DEBOUNCE).await;
-                        while rescan_rx.try_recv().is_ok() {}
-                        if *shutdown_rx.borrow() {
+
+                        // トレーリングデバウンス: 連続するファイル変更イベントが落ち着くまで待機
+                        let now = tokio::time::Instant::now();
+                        let max_deadline = now + MAX_RESCAN_DEBOUNCE;
+                        let timer = tokio::time::sleep_until(now + RESCAN_DEBOUNCE);
+                        tokio::pin!(timer);
+
+                        let mut should_shutdown = false;
+                        loop {
+                            tokio::select! {
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() {
+                                        should_shutdown = true;
+                                        break;
+                                    }
+                                }
+                                next_event = rescan_rx.recv() => {
+                                    if next_event.is_none() {
+                                        should_shutdown = true;
+                                        break;
+                                    }
+                                    let next_deadline =
+                                        (tokio::time::Instant::now() + RESCAN_DEBOUNCE)
+                                            .min(max_deadline);
+                                    timer.as_mut().reset(next_deadline);
+                                }
+                                _ = &mut timer => {
+                                    break;
+                                }
+                            }
+                        }
+
+                        if should_shutdown || *shutdown_rx.borrow() {
                             break;
                         }
+                        while rescan_rx.try_recv().is_ok() {}
+
                         tracing::info!("filesystem change detected; rescanning applications");
-                        rescan_and_sync(&scanner, &db, &app_provider, &icon_cache, &config_clone).await;
+                        rescan_and_sync(
+                            &scanner,
+                            &db,
+                            &app_provider,
+                            &icon_cache,
+                            &config_clone,
+                            &scan_in_progress,
+                            &mut shutdown_rx,
+                        )
+                        .await;
+                        // スキャン＆アイコン抽出中に発生したイベントを整理
+                        while rescan_rx.try_recv().is_ok() {}
                     }
                 }
             }
@@ -284,8 +346,20 @@ async fn rescan_and_sync(
     app_provider: &Arc<AppProvider>,
     icon_cache: &Arc<IconCacheManager>,
     config: &Config,
+    scan_in_progress: &AtomicBool,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) {
+    if scan_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        tracing::debug!("application scan already in progress; skipping duplicate trigger");
+        return;
+    }
+    let _scan_guard = FlagGuard(scan_in_progress);
+
     let scanner = Arc::clone(scanner);
+    let db = Arc::clone(db);
     let extra_dirs = config.extra_scan_dirs.clone();
     let excluded_apps = config.excluded_apps.clone();
 
@@ -294,11 +368,22 @@ async fn rescan_and_sync(
         apps.retain(|app| {
             !should_exclude_entry(&app.name, app.exec_path.as_deref(), &excluded_apps)
         });
-        Ok::<_, kasumi_platform::PlatformError>(apps)
+
+        let reloaded_apps = {
+            let mut guard = db.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = guard.replace_apps(&apps) {
+                tracing::warn!(error = %err, "failed to persist scanned apps to SQLite");
+                apps
+            } else {
+                guard.list_apps().unwrap_or(apps)
+            }
+        };
+
+        Ok::<_, kasumi_platform::PlatformError>(reloaded_apps)
     })
     .await;
 
-    let scanned_apps = match scan_result {
+    let reloaded_apps = match scan_result {
         Ok(Ok(apps)) => apps,
         Ok(Err(err)) => {
             tracing::warn!(error = %err, "application scan failed");
@@ -310,17 +395,22 @@ async fn rescan_and_sync(
         }
     };
 
-    let reloaded_apps = {
-        let mut guard = db.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = guard.replace_apps(&scanned_apps) {
-            tracing::warn!(error = %err, "failed to persist scanned apps to SQLite");
-            scanned_apps
-        } else {
-            guard.list_apps().unwrap_or(scanned_apps)
-        }
-    };
-
     tracing::info!(app_count = reloaded_apps.len(), "application index updated");
-    app_provider.reload_apps(reloaded_apps.clone());
-    let _ = icon_cache.spawn_sync(reloaded_apps);
+    app_provider.reload_apps(reloaded_apps);
+
+    if *shutdown_rx.borrow() {
+        return;
+    }
+
+    // `reload_apps` で既存 `icon_hash` を引き継いだ最新スナップショットを渡し、
+    // アイコン抽出完了まで多重スキャンを抑止する（シャットダウン時は即座に離脱）
+    let mut sync_handle = icon_cache.spawn_sync(app_provider.apps_snapshot());
+    tokio::select! {
+        _ = shutdown_rx.changed() => {}
+        res = &mut sync_handle => {
+            if let Err(join_err) = res {
+                tracing::warn!(error = %join_err, "icon cache sync task panicked");
+            }
+        }
+    }
 }

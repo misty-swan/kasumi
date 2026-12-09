@@ -18,8 +18,8 @@ use kasumi_platform::AppLauncher;
 ///
 /// 検索時はインメモリキャッシュ（`apps` / `usage`）のみを参照し、ディスク I/O を一切発生させない。
 pub struct AppProvider {
-    apps: RwLock<Vec<AppEntry>>,
-    usage: RwLock<HashMap<String, UsageRecord>>,
+    apps: RwLock<Arc<Vec<AppEntry>>>,
+    usage: RwLock<Arc<HashMap<String, UsageRecord>>>,
     engine: Mutex<SearchEngine>,
     db: Arc<Mutex<Database>>,
     launcher: Arc<dyn AppLauncher>,
@@ -36,8 +36,8 @@ impl AppProvider {
         icons_dir: PathBuf,
     ) -> Self {
         Self {
-            apps: RwLock::new(apps),
-            usage: RwLock::new(usage),
+            apps: RwLock::new(Arc::new(apps)),
+            usage: RwLock::new(Arc::new(usage)),
             engine: Mutex::new(SearchEngine::new()),
             db,
             launcher,
@@ -49,44 +49,52 @@ impl AppProvider {
     ///
     /// 新しいエントリの `icon_hash` が `None` の場合、既存のキャッシュにある `icon_hash` を引き継ぐ。
     pub fn reload_apps(&self, mut apps: Vec<AppEntry>) {
-        let mut guard = self.apps.write().unwrap_or_else(|e| e.into_inner());
-        let existing_hashes: HashMap<&str, &str> = guard
-            .iter()
-            .filter_map(|a| a.icon_hash.as_deref().map(|h| (a.id.as_str(), h)))
-            .collect();
+        let count = {
+            let mut guard = self.apps.write().unwrap_or_else(|e| e.into_inner());
+            let existing_hashes: HashMap<&str, &str> = guard
+                .iter()
+                .filter_map(|a| a.icon_hash.as_deref().map(|h| (a.id.as_str(), h)))
+                .collect();
 
-        for app in &mut apps {
-            if app.icon_hash.is_none() {
-                if let Some(&hash) = existing_hashes.get(app.id.as_str()) {
-                    app.icon_hash = Some(hash.to_string());
+            for app in &mut apps {
+                if app.icon_hash.is_none() {
+                    if let Some(&hash) = existing_hashes.get(app.id.as_str()) {
+                        app.icon_hash = Some(hash.to_string());
+                    }
                 }
             }
-        }
 
-        let count = apps.len();
-        *guard = apps;
+            let count = apps.len();
+            *guard = Arc::new(apps);
+            count
+        };
         tracing::debug!(app_count = count, "reloaded in-memory app cache");
     }
 
     /// 指定アプリのインメモリ `icon_hash` を更新する。
     pub fn update_icon_hash(&self, app_id: &str, icon_hash: String) {
         let mut guard = self.apps.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.iter_mut().find(|a| a.id == app_id) {
+        let already_same = guard
+            .iter()
+            .find(|a| a.id == app_id)
+            .is_some_and(|a| a.icon_hash.as_deref() == Some(icon_hash.as_str()));
+        if already_same {
+            return;
+        }
+        if let Some(entry) = Arc::make_mut(&mut *guard).iter_mut().find(|a| a.id == app_id) {
             entry.icon_hash = Some(icon_hash);
         }
     }
 
     /// 現在キャッシュされているアプリ一覧のスナップショットを返す。
     pub fn apps_snapshot(&self) -> Vec<AppEntry> {
-        self.apps
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        let apps = Arc::clone(&self.apps.read().unwrap_or_else(|e| e.into_inner()));
+        (*apps).clone()
     }
 
     fn find_app(&self, item_id: &str) -> Option<AppEntry> {
-        let guard = self.apps.read().unwrap_or_else(|e| e.into_inner());
-        guard.iter().find(|a| a.id == item_id).cloned()
+        let apps = Arc::clone(&self.apps.read().unwrap_or_else(|e| e.into_inner()));
+        apps.iter().find(|a| a.id == item_id).cloned()
     }
 
     fn record_launch(&self, item_id: &str) {
@@ -103,13 +111,13 @@ impl AppProvider {
         match updated {
             Ok(record) => {
                 let mut usage_guard = self.usage.write().unwrap_or_else(|e| e.into_inner());
-                usage_guard.insert(item_id.to_string(), record);
+                Arc::make_mut(&mut *usage_guard).insert(item_id.to_string(), record);
             }
             Err(err) => {
                 tracing::warn!(item_id, error = %err, "failed to persist launch usage to SQLite");
                 // DB 保存に失敗してもインメモリ側は更新しておく
                 let mut usage_guard = self.usage.write().unwrap_or_else(|e| e.into_inner());
-                let entry = usage_guard
+                let entry = Arc::make_mut(&mut *usage_guard)
                     .entry(item_id.to_string())
                     .or_insert_with(|| UsageRecord {
                         item_id: item_id.to_string(),
@@ -130,18 +138,21 @@ impl Provider for AppProvider {
 
     fn search(&self, query: &str, ctx: &SearchContext) -> Vec<SearchItem> {
         let start = Instant::now();
-        let apps_guard = self.apps.read().unwrap_or_else(|e| e.into_inner());
-        let usage_guard = self.usage.read().unwrap_or_else(|e| e.into_inner());
-        let mut engine_guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
 
-        let results =
-            engine_guard.search_apps(query, &apps_guard, &usage_guard, ctx, &self.icons_dir);
+        // RwLock の保持は Arc::clone のみに留め、検索処理・ログ出力中はロックを解放する
+        let apps = Arc::clone(&self.apps.read().unwrap_or_else(|e| e.into_inner()));
+        let usage = Arc::clone(&self.usage.read().unwrap_or_else(|e| e.into_inner()));
+
+        let results = {
+            let mut engine_guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+            engine_guard.search_apps(query, &apps, &usage, ctx, &self.icons_dir)
+        };
         let elapsed = start.elapsed();
 
         tracing::debug!(
             provider = "apps",
             query_len = query.len(),
-            candidates = apps_guard.len(),
+            candidates = apps.len(),
             results = results.len(),
             elapsed_us = elapsed.as_micros() as u64,
             elapsed_ms = elapsed.as_secs_f64() * 1000.0,
@@ -152,34 +163,95 @@ impl Provider for AppProvider {
     }
 
     fn execute(&self, item_id: &str, action_id: &str) -> Result<ExecuteOutcome, CoreError> {
-        let entry = self
-            .find_app(item_id)
-            .ok_or_else(|| CoreError::NotFound(format!("app not found: {item_id}")))?;
+        let entry = match self.find_app(item_id) {
+            Some(entry) => entry,
+            None => {
+                tracing::warn!(
+                    item_id,
+                    action_id,
+                    "execute requested for unknown app"
+                );
+                return Err(CoreError::NotFound(format!("app not found: {item_id}")));
+            }
+        };
+
+        tracing::info!(
+            item_id = %entry.id,
+            app_name = %entry.name,
+            action_id,
+            exec_path = ?entry.exec_path,
+            aumid = ?entry.aumid,
+            source = ?entry.source,
+            "executing app action"
+        );
 
         match action_id {
             ACTION_LAUNCH => {
-                self.launcher
-                    .launch(&entry, false)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                if let Err(err) = self.launcher.launch(&entry, false) {
+                    tracing::error!(
+                        item_id = %entry.id,
+                        app_name = %entry.name,
+                        action_id,
+                        exec_path = ?entry.exec_path,
+                        aumid = ?entry.aumid,
+                        error = %err,
+                        "failed to launch application"
+                    );
+                    return Err(CoreError::Other(format!(
+                        "failed to launch '{}' ({}): {err}",
+                        entry.name, entry.id
+                    )));
+                }
                 self.record_launch(item_id);
                 Ok(ExecuteOutcome::CloseWindow)
             }
             ACTION_LAUNCH_ELEVATED => {
-                self.launcher
-                    .launch(&entry, true)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                if let Err(err) = self.launcher.launch(&entry, true) {
+                    tracing::error!(
+                        item_id = %entry.id,
+                        app_name = %entry.name,
+                        action_id,
+                        exec_path = ?entry.exec_path,
+                        aumid = ?entry.aumid,
+                        error = %err,
+                        "failed to launch application elevated"
+                    );
+                    return Err(CoreError::Other(format!(
+                        "failed to launch '{}' ({}) elevated: {err}",
+                        entry.name, entry.id
+                    )));
+                }
                 self.record_launch(item_id);
                 Ok(ExecuteOutcome::CloseWindow)
             }
             ACTION_OPEN_DIR => {
-                self.launcher
-                    .open_install_dir(&entry)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                if let Err(err) = self.launcher.open_install_dir(&entry) {
+                    tracing::error!(
+                        item_id = %entry.id,
+                        app_name = %entry.name,
+                        action_id,
+                        exec_path = ?entry.exec_path,
+                        error = %err,
+                        "failed to open application install directory"
+                    );
+                    return Err(CoreError::Other(format!(
+                        "failed to open install dir for '{}' ({}): {err}",
+                        entry.name, entry.id
+                    )));
+                }
                 Ok(ExecuteOutcome::CloseWindow)
             }
-            other => Err(CoreError::InvalidAction(format!(
-                "unsupported action '{other}' for provider 'apps'"
-            ))),
+            other => {
+                tracing::warn!(
+                    item_id = %entry.id,
+                    app_name = %entry.name,
+                    action_id = other,
+                    "unsupported action requested for provider 'apps'"
+                );
+                Err(CoreError::InvalidAction(format!(
+                    "unsupported action '{other}' for provider 'apps'"
+                )))
+            }
         }
     }
 }

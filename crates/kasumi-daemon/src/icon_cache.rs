@@ -1,8 +1,10 @@
 //! アプリケーションアイコンの抽出・SHA-256 PNG キャッシュ管理（`IconCacheManager`）。
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kasumi_core::db::Database;
@@ -15,6 +17,14 @@ use crate::provider::AppProvider;
 /// 抽出・保存するアイコンの既定サイズ（64x64 px）。
 pub const DEFAULT_ICON_SIZE: u32 = 64;
 
+struct SyncGuard<'a>(&'a AtomicBool);
+
+impl Drop for SyncGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// `%LOCALAPPDATA%\kasumi\icons\<sha256_hex>.png` に PNG アイコンをキャッシュし、
 /// SQLite と `AppProvider` のインメモリキャッシュを同期するマネージャー。
 pub struct IconCacheManager {
@@ -23,6 +33,7 @@ pub struct IconCacheManager {
     db: Arc<Mutex<Database>>,
     provider: Arc<AppProvider>,
     icon_size: u32,
+    sync_in_progress: AtomicBool,
 }
 
 impl IconCacheManager {
@@ -39,6 +50,7 @@ impl IconCacheManager {
             db,
             provider,
             icon_size: DEFAULT_ICON_SIZE,
+            sync_in_progress: AtomicBool::new(false),
         }
     }
 
@@ -60,28 +72,65 @@ impl IconCacheManager {
 
     /// 渡された `entries` に対してアイコン抽出・PNG 保存・DB / メモリ更新を同期実行する。
     pub fn sync_icons(&self, entries: &[AppEntry]) {
-        if let Err(err) = fs::create_dir_all(&self.icons_dir) {
-            tracing::warn!(
-                dir = %self.icons_dir.display(),
-                error = %err,
-                "failed to create icon cache directory"
+        if entries.is_empty() {
+            return;
+        }
+
+        if self
+            .sync_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            tracing::debug!("icon cache sync already in progress; skipping duplicate run");
+            return;
+        }
+        let _guard = SyncGuard(&self.sync_in_progress);
+
+        // キャッシュディレクトリを 1 回だけ走査して既存 PNG のハッシュ集合を構築
+        let mut cached_hashes = match load_existing_icon_hashes(&self.icons_dir) {
+            Ok(hashes) => hashes,
+            Err(_) => {
+                if let Err(err) = fs::create_dir_all(&self.icons_dir) {
+                    tracing::warn!(
+                        dir = %self.icons_dir.display(),
+                        error = %err,
+                        "failed to create icon cache directory"
+                    );
+                    return;
+                }
+                HashSet::new()
+            }
+        };
+
+        // 既にハッシュが設定され、対応 PNG もキャッシュ済みのエントリを高速に除外
+        let mut pending = Vec::new();
+        let mut skipped_count = 0usize;
+        for entry in entries {
+            let is_cached = entry
+                .icon_hash
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .is_some_and(|h| cached_hashes.contains(h));
+            if is_cached {
+                skipped_count += 1;
+            } else {
+                pending.push(entry);
+            }
+        }
+
+        if pending.is_empty() {
+            tracing::debug!(
+                total = entries.len(),
+                skipped = skipped_count,
+                "all application icons are already cached; skipping extraction"
             );
             return;
         }
 
         let mut extracted_count = 0usize;
-        let mut skipped_count = 0usize;
+        let mut db_updated_count = 0usize;
 
-        for entry in entries {
-            // 既にハッシュが設定されており、対応するキャッシュファイルも存在すればスキップ
-            if let Some(existing_hash) = entry.icon_hash.as_deref().filter(|h| !h.is_empty()) {
-                let existing_path = self.icon_path(existing_hash);
-                if existing_path.exists() {
-                    skipped_count += 1;
-                    continue;
-                }
-            }
-
+        for entry in pending {
             let png_bytes = match self.extractor.extract_png(entry, self.icon_size) {
                 Ok(Some(bytes)) if !bytes.is_empty() => bytes,
                 Ok(_) => continue,
@@ -97,9 +146,8 @@ impl IconCacheManager {
             };
 
             let hash = sha256_hex(&png_bytes);
-            let target_path = self.icon_path(&hash);
-
-            if !target_path.exists() {
+            if !cached_hashes.contains(&hash) {
+                let target_path = self.icon_path(&hash);
                 if let Err(err) = write_atomic(&target_path, &png_bytes) {
                     tracing::warn!(
                         app_id = %entry.id,
@@ -109,26 +157,33 @@ impl IconCacheManager {
                     );
                     continue;
                 }
+                cached_hashes.insert(hash.clone());
             }
 
-            {
-                let db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(err) = db_guard.update_icon_hash(&entry.id, &hash) {
-                    tracing::warn!(
-                        app_id = %entry.id,
-                        error = %err,
-                        "failed to update icon_hash in SQLite"
-                    );
+            // ハッシュ値に変化がある場合のみ SQLite とインメモリキャッシュを更新
+            if entry.icon_hash.as_deref() != Some(hash.as_str()) {
+                {
+                    let db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(err) = db_guard.update_icon_hash(&entry.id, &hash) {
+                        tracing::warn!(
+                            app_id = %entry.id,
+                            error = %err,
+                            "failed to update icon_hash in SQLite"
+                        );
+                    } else {
+                        db_updated_count += 1;
+                    }
                 }
+                self.provider.update_icon_hash(&entry.id, hash);
             }
 
-            self.provider.update_icon_hash(&entry.id, hash);
             extracted_count += 1;
         }
 
         tracing::info!(
             total = entries.len(),
             extracted = extracted_count,
+            db_updated = db_updated_count,
             skipped = skipped_count,
             "icon cache synchronization finished"
         );
@@ -137,6 +192,22 @@ impl IconCacheManager {
     fn icon_path(&self, hash: &str) -> PathBuf {
         self.icons_dir.join(format!("{hash}.png"))
     }
+}
+
+fn load_existing_icon_hashes(dir: &Path) -> std::io::Result<HashSet<String>> {
+    let mut hashes = HashSet::new();
+    for entry in fs::read_dir(dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        if let Some(stem) = file_name.to_str().and_then(|s| s.strip_suffix(".png")) {
+            if !stem.is_empty() {
+                hashes.insert(stem.to_string());
+            }
+        }
+    }
+    Ok(hashes)
 }
 
 /// バイト列の SHA-256 ハッシュを小文字 16 進文字列として返す。
