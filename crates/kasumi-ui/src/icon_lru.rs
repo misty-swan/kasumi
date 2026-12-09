@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::Read;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
@@ -7,9 +9,13 @@ use lru::LruCache;
 /// Default maximum number of decoded icon handles kept in memory.
 pub const DEFAULT_ICON_CACHE_CAPACITY: usize = 64;
 
+/// Default maximum icon file size in bytes (2 MiB) allowed to be loaded into memory.
+pub const DEFAULT_MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Bounded LRU cache for application icons rendered in the launcher list.
 pub struct IconLruCache {
     cache: LruCache<PathBuf, image::Handle>,
+    max_file_bytes: u64,
 }
 
 impl Default for IconLruCache {
@@ -19,33 +25,109 @@ impl Default for IconLruCache {
 }
 
 impl IconLruCache {
-    /// Creates a new icon cache with the given maximum entry count (minimum 1).
+    /// Creates a new icon cache with the given maximum entry count (minimum 1)
+    /// and the default file size limit ([`DEFAULT_MAX_ICON_BYTES`]).
     pub fn new(capacity: usize) -> Self {
+        Self::with_max_file_bytes(capacity, DEFAULT_MAX_ICON_BYTES)
+    }
+
+    /// Creates a new icon cache with the given maximum entry count (minimum 1)
+    /// and maximum allowed file size in bytes.
+    pub fn with_max_file_bytes(capacity: usize, max_file_bytes: u64) -> Self {
         let cap = NonZeroUsize::new(capacity.max(1)).expect("capacity is at least 1");
         Self {
             cache: LruCache::new(cap),
+            max_file_bytes,
         }
     }
 
     /// Returns a cached [`image::Handle`] for `path`, or loads it from disk and
-    /// inserts it into the LRU cache. Returns `None` if reading fails or the file is empty.
+    /// inserts it into the LRU cache.
+    ///
+    /// Returns `None` if reading fails, the path is not a regular file, the file
+    /// is empty, or its size exceeds the configured maximum byte limit.
     pub fn get_or_load(&mut self, path: &Path) -> Option<image::Handle> {
         if let Some(handle) = self.cache.get(path) {
             return Some(handle.clone());
         }
 
-        let bytes = match std::fs::read(path) {
-            Ok(b) if !b.is_empty() => b,
-            Ok(_) => return None,
+        let bytes = self.read_bounded_bytes(path)?;
+        let handle = image::Handle::from_bytes(bytes);
+        self.cache.put(path.to_path_buf(), handle.clone());
+        Some(handle)
+    }
+
+    /// Reads `path` into memory while enforcing regular-file, non-empty, and
+    /// maximum-size guards both before and during reading (to guard against
+    /// TOCTOU file growth or special files).
+    fn read_bounded_bytes(&self, path: &Path) -> Option<Vec<u8>> {
+        if self.max_file_bytes == 0 {
+            tracing::debug!("skipping icon '{}': max_file_bytes is 0", path.display());
+            return None;
+        }
+
+        let file = match File::open(path) {
+            Ok(f) => f,
             Err(err) => {
-                tracing::debug!("failed to read icon '{}': {}", path.display(), err);
+                tracing::debug!("failed to open icon '{}': {}", path.display(), err);
                 return None;
             }
         };
 
-        let handle = image::Handle::from_bytes(bytes);
-        self.cache.put(path.to_path_buf(), handle.clone());
-        Some(handle)
+        let metadata = match file.metadata() {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::debug!(
+                    "failed to read metadata for icon '{}': {}",
+                    path.display(),
+                    err
+                );
+                return None;
+            }
+        };
+
+        if !metadata.is_file() {
+            tracing::debug!("skipping icon '{}': not a regular file", path.display());
+            return None;
+        }
+
+        let advertised_len = metadata.len();
+        if advertised_len == 0 {
+            tracing::debug!("skipping empty icon '{}'", path.display());
+            return None;
+        }
+        if advertised_len > self.max_file_bytes {
+            tracing::warn!(
+                "skipping oversized icon '{}' ({} bytes > limit {} bytes)",
+                path.display(),
+                advertised_len,
+                self.max_file_bytes
+            );
+            return None;
+        }
+
+        let cap = usize::try_from(advertised_len).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(cap);
+        let read_limit = self.max_file_bytes.saturating_add(1);
+        if let Err(err) = file.take(read_limit).read_to_end(&mut bytes) {
+            tracing::debug!("failed to read icon '{}': {}", path.display(), err);
+            return None;
+        }
+
+        if bytes.is_empty() {
+            tracing::debug!("skipping empty icon '{}'", path.display());
+            return None;
+        }
+        if (bytes.len() as u64) > self.max_file_bytes {
+            tracing::warn!(
+                "skipping oversized icon '{}' (exceeded limit {} bytes while reading)",
+                path.display(),
+                self.max_file_bytes
+            );
+            return None;
+        }
+
+        Some(bytes)
     }
 
     /// Drops all cached icon handles to release memory while the window is hidden.
@@ -66,6 +148,16 @@ impl IconLruCache {
     /// Returns `true` if `path` is currently present in the cache without promoting it.
     pub fn contains(&self, path: &Path) -> bool {
         self.cache.contains(path)
+    }
+
+    /// Returns the maximum number of entries this cache can hold.
+    pub fn capacity(&self) -> usize {
+        self.cache.cap().get()
+    }
+
+    /// Returns the maximum file size in bytes allowed for a single icon.
+    pub fn max_file_bytes(&self) -> u64 {
+        self.max_file_bytes
     }
 }
 
@@ -95,6 +187,8 @@ mod tests {
         let dir = temp_dir_for_test("cap64");
         let mut cache = IconLruCache::default();
         assert!(cache.is_empty());
+        assert_eq!(cache.capacity(), DEFAULT_ICON_CACHE_CAPACITY);
+        assert_eq!(cache.max_file_bytes(), DEFAULT_MAX_ICON_BYTES);
 
         let mut paths = Vec::new();
         for i in 0..70 {
@@ -167,6 +261,149 @@ mod tests {
         assert!(cache.contains(&a));
         assert!(!cache.contains(&b));
         assert!(cache.contains(&c));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_oversized_files_and_allows_exact_limit() {
+        let dir = temp_dir_for_test("size-guard");
+
+        // Verify default 2 MiB guard boundary.
+        let mut default_cache = IconLruCache::default();
+        let exact_default = dir.join("exact_2mb.png");
+        fs::write(&exact_default, vec![0xAB; DEFAULT_MAX_ICON_BYTES as usize]).unwrap();
+        assert!(default_cache.get_or_load(&exact_default).is_some());
+        assert!(default_cache.contains(&exact_default));
+
+        let over_default = dir.join("over_2mb.png");
+        fs::write(
+            &over_default,
+            vec![0xCD; (DEFAULT_MAX_ICON_BYTES as usize) + 1],
+        )
+        .unwrap();
+        assert!(default_cache.get_or_load(&over_default).is_none());
+        assert!(!default_cache.contains(&over_default));
+        assert_eq!(default_cache.len(), 1);
+
+        // Verify custom limit boundary.
+        let mut custom_cache = IconLruCache::with_max_file_bytes(4, 16);
+        let at_limit = dir.join("at_limit.png");
+        let over_limit = dir.join("over_limit.png");
+        fs::write(&at_limit, vec![1u8; 16]).unwrap();
+        fs::write(&over_limit, vec![1u8; 17]).unwrap();
+
+        assert!(custom_cache.get_or_load(&at_limit).is_some());
+        assert!(custom_cache.get_or_load(&over_limit).is_none());
+        assert!(custom_cache.contains(&at_limit));
+        assert!(!custom_cache.contains(&over_limit));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_regular_file_paths() {
+        let dir = temp_dir_for_test("non-regular");
+        let mut cache = IconLruCache::new(4);
+
+        assert!(cache.get_or_load(&dir).is_none());
+        assert!(cache.is_empty());
+        assert!(!cache.contains(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_miss_does_not_evict_existing_entries_or_negative_cache() {
+        let dir = temp_dir_for_test("miss-behavior");
+        let mut cache = IconLruCache::with_max_file_bytes(2, 32);
+
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        let missing = dir.join("later.png");
+        let empty = dir.join("empty.png");
+        let oversized = dir.join("oversized.png");
+
+        fs::write(&a, b"icon-a").unwrap();
+        fs::write(&b, b"icon-b").unwrap();
+        fs::write(&empty, b"").unwrap();
+        fs::write(&oversized, vec![0xFF; 64]).unwrap();
+
+        assert!(cache.get_or_load(&a).is_some());
+        assert!(cache.get_or_load(&b).is_some());
+        assert_eq!(cache.len(), 2);
+
+        // Failed loads must not evict existing valid entries.
+        assert!(cache.get_or_load(&missing).is_none());
+        assert!(cache.get_or_load(&empty).is_none());
+        assert!(cache.get_or_load(&oversized).is_none());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains(&a));
+        assert!(cache.contains(&b));
+
+        // Creating the previously missing file should succeed on the next lookup.
+        fs::write(&missing, b"icon-later").unwrap();
+        assert!(cache.get_or_load(&missing).is_some());
+        assert!(cache.contains(&missing));
+        assert_eq!(cache.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_releases_all_entries_and_forces_reload_from_disk() {
+        let dir = temp_dir_for_test("clear-behavior");
+        let mut cache = IconLruCache::new(4);
+
+        // Clearing an already-empty cache is a safe no-op.
+        cache.clear();
+        assert!(cache.is_empty());
+
+        let persisted = dir.join("persisted.png");
+        let ephemeral = dir.join("ephemeral.png");
+        fs::write(&persisted, b"persisted-bytes").unwrap();
+        fs::write(&ephemeral, b"ephemeral-bytes").unwrap();
+
+        assert!(cache.get_or_load(&persisted).is_some());
+        assert!(cache.get_or_load(&ephemeral).is_some());
+        assert_eq!(cache.len(), 2);
+
+        fs::remove_file(&ephemeral).unwrap();
+        // Before clear, removed file is still served from cache.
+        assert!(cache.get_or_load(&ephemeral).is_some());
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        assert!(!cache.contains(&persisted));
+        assert!(!cache.contains(&ephemeral));
+
+        // After clear, removed file misses and remaining file reloads from disk.
+        assert!(cache.get_or_load(&ephemeral).is_none());
+        assert!(!cache.contains(&ephemeral));
+        assert!(cache.get_or_load(&persisted).is_some());
+        assert!(cache.contains(&persisted));
+        assert_eq!(cache.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_capacity_clamps_to_one() {
+        let dir = temp_dir_for_test("zero-cap");
+        let mut cache = IconLruCache::new(0);
+        assert_eq!(cache.capacity(), 1);
+
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+
+        assert!(cache.get_or_load(&a).is_some());
+        assert!(cache.get_or_load(&b).is_some());
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.contains(&a));
+        assert!(cache.contains(&b));
 
         let _ = fs::remove_dir_all(&dir);
     }

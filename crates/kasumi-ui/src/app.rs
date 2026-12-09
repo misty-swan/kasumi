@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iced::keyboard::key::Named;
+use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{self, Key};
+use iced::event;
 use iced::widget::{button, column, container, image, row, scrollable, text, text_input, Space};
 use iced::{window, Alignment, Element, Length, Size, Subscription, Task, Theme};
 use kasumi_core::ipc::{DaemonToUi, UiToDaemon};
@@ -63,6 +64,7 @@ pub struct KasumiApp {
     window_helper: Arc<dyn WindowHelper>,
     window_id: Option<window::Id>,
     search_input_id: text_input::Id,
+    results_scrollable_id: scrollable::Id,
 }
 
 /// Runs the Kasumi Iced UI application using the `tiny-skia` software renderer.
@@ -90,6 +92,7 @@ pub fn run(config: AppConfig) -> iced::Result {
 impl KasumiApp {
     fn new(config: AppConfig) -> (Self, Task<Message>) {
         let search_input_id = text_input::Id::unique();
+        let results_scrollable_id = scrollable::Id::unique();
         let focus_task = text_input::focus(search_input_id.clone());
 
         let app = Self {
@@ -110,6 +113,7 @@ impl KasumiApp {
             window_helper: kasumi_platform::default_window_helper(),
             window_id: None,
             search_input_id,
+            results_scrollable_id,
         };
 
         (app, focus_task)
@@ -124,16 +128,35 @@ impl KasumiApp {
 
         let window_sub = window::events().map(|(id, event)| Message::WindowEvent(id, event));
 
-        let key_sub = keyboard::on_key_press(|key, modifiers| match key {
-            Key::Named(Named::ArrowDown) => Some(Message::SelectNext),
-            Key::Named(Named::ArrowUp) => Some(Message::SelectPrev),
-            Key::Named(Named::Enter) => Some(Message::ExecuteSelected),
-            Key::Named(Named::Escape) => Some(Message::EscapePressed),
-            Key::Character(ref c) if modifiers.control() && c.as_ref().eq_ignore_ascii_case("n") => {
-                Some(Message::SelectNext)
-            }
-            Key::Character(ref c) if modifiers.control() && c.as_ref().eq_ignore_ascii_case("p") => {
-                Some(Message::SelectPrev)
+        let key_sub = event::listen_with(|ev, status, _id| match ev {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                ..
+            }) => {
+                if modifiers.control() {
+                    let is_n = matches!(physical_key, Physical::Code(Code::KeyN))
+                        || matches!(key, Key::Character(ref c) if c.as_ref().eq_ignore_ascii_case("n") || c.as_ref() == "\u{000e}");
+                    if is_n {
+                        return Some(Message::SelectNext);
+                    }
+                    let is_p = matches!(physical_key, Physical::Code(Code::KeyP))
+                        || matches!(key, Key::Character(ref c) if c.as_ref().eq_ignore_ascii_case("p") || c.as_ref() == "\u{0010}");
+                    if is_p {
+                        return Some(Message::SelectPrev);
+                    }
+                }
+                match key {
+                    Key::Named(Named::ArrowDown) => Some(Message::SelectNext),
+                    Key::Named(Named::ArrowUp) => Some(Message::SelectPrev),
+                    Key::Named(Named::Escape) => Some(Message::EscapePressed),
+                    // Only handle Enter here when text_input did not already capture & submit it.
+                    Key::Named(Named::Enter) if status == event::Status::Ignored => {
+                        Some(Message::ExecuteSelected)
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         });
@@ -154,11 +177,12 @@ impl KasumiApp {
                 self.query = new_query;
                 self.selected_index = 0;
                 self.send_search();
-                Task::none()
+                self.scroll_to_selected()
             }
             Message::SelectNext => {
                 if self.visible && !self.results.is_empty() {
                     self.selected_index = (self.selected_index + 1) % self.results.len();
+                    return self.scroll_to_selected();
                 }
                 Task::none()
             }
@@ -169,6 +193,7 @@ impl KasumiApp {
                     } else {
                         self.selected_index -= 1;
                     }
+                    return self.scroll_to_selected();
                 }
                 Task::none()
             }
@@ -393,6 +418,19 @@ impl KasumiApp {
         }
     }
 
+    fn scroll_to_selected(&self) -> Task<Message> {
+        let len = self.results.len();
+        let y = if len <= 1 {
+            0.0
+        } else {
+            (self.selected_index as f32 / (len - 1) as f32).clamp(0.0, 1.0)
+        };
+        scrollable::snap_to(
+            self.results_scrollable_id.clone(),
+            scrollable::RelativeOffset { x: 0.0, y },
+        )
+    }
+
     fn send_search(&mut self) {
         self.seq = self.seq.wrapping_add(1);
         let msg = UiToDaemon::Search {
@@ -436,6 +474,7 @@ impl KasumiApp {
         let search_bar = text_input("Search applications...", &self.query)
             .id(self.search_input_id.clone())
             .on_input(Message::QueryChanged)
+            .on_submit(Message::ExecuteSelected)
             .padding([12, 16])
             .size(18)
             .width(Length::Fill)
@@ -522,6 +561,7 @@ impl KasumiApp {
             }
 
             scrollable(list)
+                .id(self.results_scrollable_id.clone())
                 .height(Length::Fill)
                 .style(theme::result_scrollable)
                 .into()
