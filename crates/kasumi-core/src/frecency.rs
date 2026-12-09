@@ -41,10 +41,14 @@ pub fn frecency_score(launch_count: u64, last_used_at: i64, now_unix: i64) -> f6
 /// `frecency_score` にスケーリング係数 `10.0` を掛け、`u32::MAX` でクランプして返す。
 pub fn frecency_bonus(launch_count: u64, last_used_at: i64, now_unix: i64) -> u32 {
     let score = frecency_score(launch_count, last_used_at, now_unix);
-    if score <= 0.0 || !score.is_finite() {
+    if !score.is_finite() || score <= 0.0 {
         return 0;
     }
-    (score * 10.0).min(u32::MAX as f64) as u32
+    let scaled = score * 10.0;
+    if !scaled.is_finite() || scaled >= u32::MAX as f64 {
+        return u32::MAX;
+    }
+    scaled as u32
 }
 
 #[cfg(test)]
@@ -75,18 +79,39 @@ mod tests {
 
     #[test]
     fn decay_weight_handles_future_timestamp_and_overflow() {
+        assert_eq!(decay_weight(NOW + 1, NOW), 4.0);
         assert_eq!(decay_weight(NOW + 3600, NOW), 4.0);
         assert_eq!(decay_weight(i64::MAX, NOW), 4.0);
+        assert_eq!(decay_weight(i64::MAX, i64::MIN), 4.0);
         assert_eq!(decay_weight(i64::MIN, i64::MAX), 0.5);
+        assert_eq!(decay_weight(i64::MIN, i64::MIN), 4.0);
+        assert_eq!(decay_weight(i64::MAX, i64::MAX), 4.0);
+        // 負のタイムスタンプ（Unix epoch 以前）でも安全に減衰計算できる
+        assert_eq!(decay_weight(-100, 0), 4.0);
+        assert_eq!(decay_weight(-SECS_30D - 1, 0), 0.5);
     }
 
     #[test]
     fn frecency_score_calculation() {
         assert_eq!(frecency_score(0, NOW, NOW), 0.0);
+        assert_eq!(frecency_score(0, i64::MAX, i64::MIN), 0.0);
+        assert_eq!(frecency_score(0, i64::MIN, i64::MAX), 0.0);
         assert_eq!(frecency_score(5, NOW - 100, NOW), 20.0);
         assert_eq!(frecency_score(5, NOW - SECS_7D, NOW), 10.0);
         assert_eq!(frecency_score(5, NOW - SECS_30D, NOW), 5.0);
         assert_eq!(frecency_score(5, NOW - SECS_30D - 10, NOW), 2.5);
+    }
+
+    #[test]
+    fn frecency_score_handles_extreme_launch_counts() {
+        let max_recent = frecency_score(u64::MAX, NOW, NOW);
+        let max_stale = frecency_score(u64::MAX, NOW - SECS_30D - 1, NOW);
+        let max_future = frecency_score(u64::MAX, i64::MAX, NOW);
+
+        assert!(max_recent.is_finite() && max_recent > 0.0);
+        assert!(max_stale.is_finite() && max_stale > 0.0);
+        assert_eq!(max_future, max_recent);
+        assert!(max_recent > max_stale);
     }
 
     #[test]
@@ -100,10 +125,22 @@ mod tests {
     #[test]
     fn frecency_bonus_scaling_and_clamping() {
         assert_eq!(frecency_bonus(0, NOW, NOW), 0);
+        assert_eq!(frecency_bonus(0, i64::MAX, i64::MIN), 0);
         assert_eq!(frecency_bonus(1, NOW - 10, NOW), 40);
         assert_eq!(frecency_bonus(3, NOW - SECS_7D, NOW), 60);
         assert_eq!(frecency_bonus(1, NOW - SECS_30D - 1, NOW), 5);
-        // 極端に大きい launch_count でも u32::MAX にクランプされる
+        // 未来のタイムスタンプは経過時間 0 扱い（直近 24h 係数 4.0）
+        assert_eq!(frecency_bonus(2, NOW + 86_400, NOW), 80);
+
+        // u32::MAX クランプ境界（直近 24h では launch_count * 40）
+        // 107_374_182 * 40 = 4_294_967_280 (< u32::MAX = 4_294_967_295)
+        assert_eq!(frecency_bonus(107_374_182, NOW, NOW), 4_294_967_280);
+        // 107_374_183 * 40 = 4_294_967_320 (>= u32::MAX) -> クランプ
+        assert_eq!(frecency_bonus(107_374_183, NOW, NOW), u32::MAX);
+
+        // 極端に大きい launch_count でも全減衰帯で u32::MAX にクランプされる
         assert_eq!(frecency_bonus(u64::MAX, NOW, NOW), u32::MAX);
+        assert_eq!(frecency_bonus(u64::MAX, NOW - SECS_30D - 1, NOW), u32::MAX);
+        assert_eq!(frecency_bonus(u64::MAX, i64::MAX, i64::MIN), u32::MAX);
     }
 }

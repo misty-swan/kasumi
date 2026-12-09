@@ -66,9 +66,13 @@ impl Database {
     ///
     /// 新しい `AppEntry` の `icon_hash` が `None` の場合は、既存の `icon_hash` を保持する。
     pub fn upsert_apps(&mut self, apps: &[AppEntry]) -> Result<(), CoreError> {
+        if apps.is_empty() {
+            return Ok(());
+        }
+
         let tx = self.conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "
                 INSERT INTO apps (
                     id, name, alt_names, exec_path, launch_args,
@@ -113,14 +117,21 @@ impl Database {
     /// `apps` テーブルの内容をトランザクション内で全置換する。
     ///
     /// 同一 `id` の既存レコードに `icon_hash` が存在し、新しい `AppEntry.icon_hash` が `None` の場合は
-    /// 既存の `icon_hash` を引き継ぐ。
+    /// 既存の `icon_hash` を引き継ぐ。入力スライス内に重複 `id` が含まれる場合は後続のエントリで上書きし、
+    /// `icon_hash` は非 `None` 値を保持する。
     pub fn replace_apps(&mut self, apps: &[AppEntry]) -> Result<(), CoreError> {
         let tx = self.conn.transaction()?;
+        if apps.is_empty() {
+            tx.execute("DELETE FROM apps", [])?;
+            tx.commit()?;
+            return Ok(());
+        }
+
         {
             let mut existing_icons: HashMap<String, String> = HashMap::new();
             {
-                let mut select_stmt =
-                    tx.prepare("SELECT id, icon_hash FROM apps WHERE icon_hash IS NOT NULL")?;
+                let mut select_stmt = tx
+                    .prepare_cached("SELECT id, icon_hash FROM apps WHERE icon_hash IS NOT NULL")?;
                 let rows = select_stmt.query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?;
@@ -132,13 +143,23 @@ impl Database {
 
             tx.execute("DELETE FROM apps", [])?;
 
-            let mut insert_stmt = tx.prepare(
+            let mut insert_stmt = tx.prepare_cached(
                 "
                 INSERT INTO apps (
                     id, name, alt_names, exec_path, launch_args,
                     working_dir, aumid, icon_hash, source, updated_at
                 )
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    alt_names = excluded.alt_names,
+                    exec_path = excluded.exec_path,
+                    launch_args = excluded.launch_args,
+                    working_dir = excluded.working_dir,
+                    aumid = excluded.aumid,
+                    icon_hash = COALESCE(excluded.icon_hash, apps.icon_hash),
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
                 ",
             )?;
 
@@ -171,7 +192,7 @@ impl Database {
 
     /// 保存されているすべての `AppEntry` を取得する。
     pub fn list_apps(&self) -> Result<Vec<AppEntry>, CoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "
             SELECT
                 id, name, alt_names, exec_path, launch_args,
@@ -210,16 +231,16 @@ impl Database {
 
     /// 指定したアプリの `icon_hash` を更新する。
     pub fn update_icon_hash(&self, app_id: &str, icon_hash: &str) -> Result<(), CoreError> {
-        self.conn.execute(
-            "UPDATE apps SET icon_hash = ?1 WHERE id = ?2",
-            params![icon_hash, app_id],
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("UPDATE apps SET icon_hash = ?1 WHERE id = ?2")?;
+        stmt.execute(params![icon_hash, app_id])?;
         Ok(())
     }
 
     /// アイテムの起動を記録し、`launch_count` を +1 した最新の `UsageRecord` を返す。
     pub fn record_launch(&self, item_id: &str, now_unix: i64) -> Result<UsageRecord, CoreError> {
-        let record = self.conn.query_row(
+        let mut stmt = self.conn.prepare_cached(
             "
             INSERT INTO usage (item_id, launch_count, last_used_at)
             VALUES (?1, 1, ?2)
@@ -228,16 +249,15 @@ impl Database {
                 last_used_at = excluded.last_used_at
             RETURNING item_id, launch_count, last_used_at
             ",
-            params![item_id, now_unix],
-            |row| {
-                let count: i64 = row.get(1)?;
-                Ok(UsageRecord {
-                    item_id: row.get(0)?,
-                    launch_count: count.max(0) as u64,
-                    last_used_at: row.get(2)?,
-                })
-            },
         )?;
+        let record = stmt.query_row(params![item_id, now_unix], |row| {
+            let count: i64 = row.get(1)?;
+            Ok(UsageRecord {
+                item_id: row.get(0)?,
+                launch_count: count.max(0) as u64,
+                last_used_at: row.get(2)?,
+            })
+        })?;
         Ok(record)
     }
 
@@ -245,7 +265,7 @@ impl Database {
     pub fn load_all_usage(&self) -> Result<HashMap<String, UsageRecord>, CoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT item_id, launch_count, last_used_at FROM usage")?;
+            .prepare_cached("SELECT item_id, launch_count, last_used_at FROM usage")?;
 
         let rows = stmt.query_map([], |row| {
             let count: i64 = row.get(1)?;
@@ -268,7 +288,8 @@ impl Database {
 fn encode_alt_names(alt_names: &[String]) -> String {
     alt_names
         .iter()
-        .map(|s| s.replace('\n', " "))
+        .map(|s| s.replace("\r\n", " ").replace(['\n', '\r'], " "))
+        .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }

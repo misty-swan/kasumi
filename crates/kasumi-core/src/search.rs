@@ -1,5 +1,6 @@
 //! アプリケーション検索エンジン（`nucleo-matcher` + Frecency ランキング）。
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -11,9 +12,22 @@ use crate::model::{
     ACTION_LAUNCH_ELEVATED, ACTION_OPEN_DIR,
 };
 
+/// 完全一致（大文字小文字無視）時の加算ボーナス。
+const EXACT_MATCH_BONUS: u32 = 120;
+/// 前方一致（大文字小文字無視）時の加算ボーナス。
+const PREFIX_MATCH_BONUS: u32 = 60;
+/// 表示名フィールド一致時の優先度ボーナス。
+const NAME_FIELD_BONUS: u32 = 20;
+/// 別名・英語名フィールド一致時の優先度ボーナス。
+const ALT_NAME_FIELD_BONUS: u32 = 10;
+/// 実行ファイル名フィールド一致時の優先度ボーナス。
+const EXEC_NAME_FIELD_BONUS: u32 = 0;
+
 /// `nucleo-matcher` を用いたインメモリ高速アプリ検索エンジン。
 pub struct SearchEngine {
     matcher: Matcher,
+    needle_buf: Vec<char>,
+    haystack_buf: Vec<char>,
 }
 
 impl Default for SearchEngine {
@@ -27,6 +41,8 @@ impl SearchEngine {
     pub fn new() -> Self {
         Self {
             matcher: Matcher::new(NucleoConfig::DEFAULT),
+            needle_buf: Vec::with_capacity(64),
+            haystack_buf: Vec::with_capacity(128),
         }
     }
 
@@ -34,8 +50,8 @@ impl SearchEngine {
     ///
     /// - `query.trim()` が空の場合: `usage` に基づく Frecency スコアを返す（未使用なら `0`）。
     /// - クエリがある場合: `app.name`、`app.alt_names`、`exec_path` のファイル名それぞれに対して
-    ///   ファジーマッチを実行し、最高スコアに Frecency ボーナスを加算して返す。
-    ///   どのフィールドにも一致しなければ `None` を返す。
+    ///   ファジーマッチを実行し、完全一致・前方一致およびフィールド優先度を考慮した最高スコアに
+    ///   Frecency ボーナスを加算して返す。どのフィールドにも一致しなければ `None` を返す。
     pub fn score_app(
         &mut self,
         query: &str,
@@ -52,42 +68,17 @@ impl SearchEngine {
             return Some(bonus);
         }
 
-        let mut needle_buf = Vec::new();
-        let needle = Utf32Str::new(trimmed, &mut needle_buf);
-        let mut haystack_buf = Vec::new();
-        let mut best_match: Option<u32> = None;
+        self.needle_buf.clear();
+        let needle = Utf32Str::new(trimmed, &mut self.needle_buf);
 
-        let mut match_field = |text: &str, best: &mut Option<u32>| {
-            if text.is_empty() {
-                return;
-            }
-            haystack_buf.clear();
-            let haystack = Utf32Str::new(text, &mut haystack_buf);
-            if let Some(score) = self.matcher.fuzzy_match(haystack, needle) {
-                let score = u32::from(score);
-                *best = Some(best.map_or(score, |prev| prev.max(score)));
-            }
-        };
-
-        // 1. 表示名
-        match_field(&app.name, &mut best_match);
-
-        // 2. 別名・英語名
-        for alt in &app.alt_names {
-            match_field(alt, &mut best_match);
-        }
-
-        // 3. 実行ファイル名
-        if let Some(exec_name) = app
-            .exec_path
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-        {
-            match_field(exec_name, &mut best_match);
-        }
-
-        best_match.map(|score| score.saturating_add(bonus))
+        score_app_with_needle(
+            &mut self.matcher,
+            &mut self.haystack_buf,
+            trimmed,
+            needle,
+            app,
+            bonus,
+        )
     }
 
     /// アプリ一覧をクエリと Frecency に基づいて検索し、`SearchItem` リストを返す。
@@ -103,34 +94,209 @@ impl SearchEngine {
         ctx: &SearchContext,
         icons_dir: &Path,
     ) -> Vec<SearchItem> {
-        if ctx.max_results == 0 {
+        if ctx.max_results == 0 || apps.is_empty() {
             return Vec::new();
         }
 
-        let mut scored: Vec<(u32, &AppEntry)> = apps
-            .iter()
-            .filter_map(|app| {
-                let usage = usage_map.get(&app.id);
-                self.score_app(query, app, usage, ctx.now_unix)
-                    .map(|score| (score, app))
-            })
-            .collect();
+        let trimmed = query.trim();
+        let mut scored: Vec<(u32, &AppEntry)> = if trimmed.is_empty() {
+            apps.iter()
+                .map(|app| {
+                    let bonus = usage_map.get(&app.id).map_or(0, |u| {
+                        frecency_bonus(u.launch_count, u.last_used_at, ctx.now_unix)
+                    });
+                    (bonus, app)
+                })
+                .collect()
+        } else {
+            // クエリ側の Utf32Str 変換を 1 回だけ行い、全アプリで使い回す
+            self.needle_buf.clear();
+            let needle = Utf32Str::new(trimmed, &mut self.needle_buf);
+            let matcher = &mut self.matcher;
+            let haystack_buf = &mut self.haystack_buf;
 
-        scored.sort_by(|(score_a, app_a), (score_b, app_b)| {
+            let mut results = Vec::with_capacity(apps.len().min(ctx.max_results.saturating_mul(4)));
+            for app in apps {
+                let bonus = usage_map.get(&app.id).map_or(0, |u| {
+                    frecency_bonus(u.launch_count, u.last_used_at, ctx.now_unix)
+                });
+                if let Some(score) =
+                    score_app_with_needle(matcher, haystack_buf, trimmed, needle, app, bonus)
+                {
+                    results.push((score, app));
+                }
+            }
+            results
+        };
+
+        let cmp_scored = |(score_a, app_a): &(u32, &AppEntry),
+                          (score_b, app_b): &(u32, &AppEntry)| {
             score_b
                 .cmp(score_a)
-                .then_with(|| app_a.name.to_lowercase().cmp(&app_b.name.to_lowercase()))
+                .then_with(|| cmp_ignore_case(&app_a.name, &app_b.name))
                 .then_with(|| app_a.name.cmp(&app_b.name))
                 .then_with(|| app_a.id.cmp(&app_b.id))
-        });
+        };
 
-        scored.truncate(ctx.max_results);
+        if scored.len() > ctx.max_results {
+            scored.select_nth_unstable_by(ctx.max_results, cmp_scored);
+            scored.truncate(ctx.max_results);
+        }
+        scored.sort_unstable_by(cmp_scored);
 
         scored
             .into_iter()
             .map(|(score, app)| build_search_item(app, score, icons_dir))
             .collect()
     }
+}
+
+/// 事前に変換済みの `needle` と再利用バッファを使って単一アプリのスコアを計算する。
+fn score_app_with_needle(
+    matcher: &mut Matcher,
+    haystack_buf: &mut Vec<char>,
+    trimmed_query: &str,
+    needle: Utf32Str<'_>,
+    app: &AppEntry,
+    frecency_bonus: u32,
+) -> Option<u32> {
+    let mut best_match: Option<u32> = None;
+
+    // 1. 表示名
+    update_best_field_score(
+        matcher,
+        haystack_buf,
+        &app.name,
+        trimmed_query,
+        needle,
+        NAME_FIELD_BONUS,
+        &mut best_match,
+    );
+
+    // 2. 別名・英語名
+    for alt in &app.alt_names {
+        update_best_field_score(
+            matcher,
+            haystack_buf,
+            alt,
+            trimmed_query,
+            needle,
+            ALT_NAME_FIELD_BONUS,
+            &mut best_match,
+        );
+    }
+
+    // 3. 実行ファイル名
+    if let Some(exec_name) = app.exec_path.as_deref().and_then(extract_exec_file_name) {
+        update_best_field_score(
+            matcher,
+            haystack_buf,
+            exec_name,
+            trimmed_query,
+            needle,
+            EXEC_NAME_FIELD_BONUS,
+            &mut best_match,
+        );
+    }
+
+    best_match.map(|score| score.saturating_add(frecency_bonus))
+}
+
+/// 単一フィールドに対してファジーマッチと完全一致・前方一致ボーナスを計算し、`best` を更新する。
+fn update_best_field_score(
+    matcher: &mut Matcher,
+    haystack_buf: &mut Vec<char>,
+    raw_text: &str,
+    trimmed_query: &str,
+    needle: Utf32Str<'_>,
+    field_bonus: u32,
+    best: &mut Option<u32>,
+) {
+    let text = raw_text.trim();
+    if text.is_empty() || trimmed_query.is_empty() {
+        return;
+    }
+
+    haystack_buf.clear();
+    let haystack = Utf32Str::new(text, haystack_buf);
+    if let Some(raw_score) = matcher.fuzzy_match(haystack, needle) {
+        let (is_exact, is_prefix) = eq_or_starts_with_ignore_case(text, trimmed_query);
+        let match_bonus = if is_exact {
+            EXACT_MATCH_BONUS
+        } else if is_prefix {
+            PREFIX_MATCH_BONUS
+        } else {
+            0
+        };
+        let total = u32::from(raw_score)
+            .saturating_add(match_bonus)
+            .saturating_add(field_bonus);
+        *best = Some(best.map_or(total, |prev| prev.max(total)));
+    }
+}
+
+/// 実行ファイルパスからファイル名部分を抽出する（Windows の `\` 区切りにも対応）。
+fn extract_exec_file_name(path: &Path) -> Option<&str> {
+    if let Some(raw) = path.to_str() {
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        let name = trimmed
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(trimmed)
+            .trim();
+        if !name.is_empty() {
+            return Some(name);
+        }
+        return None;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// 大文字小文字を区別せず、`text` が `query` と `(完全一致, 前方一致)` かどうかをゼロアロケーションで判定する。
+fn eq_or_starts_with_ignore_case(text: &str, query: &str) -> (bool, bool) {
+    if text.is_ascii() && query.is_ascii() {
+        let tb = text.as_bytes();
+        let qb = query.as_bytes();
+        if tb.len() < qb.len() {
+            return (false, false);
+        }
+        let is_prefix = tb[..qb.len()].eq_ignore_ascii_case(qb);
+        let is_exact = is_prefix && tb.len() == qb.len();
+        return (is_exact, is_prefix);
+    }
+
+    let mut text_chars = text.chars().flat_map(char::to_lowercase);
+    let mut query_chars = query.chars().flat_map(char::to_lowercase);
+
+    loop {
+        match (query_chars.next(), text_chars.next()) {
+            (None, None) => return (true, true),
+            (None, Some(_)) => return (false, true),
+            (Some(_), None) => return (false, false),
+            (Some(qc), Some(tc)) if qc == tc => continue,
+            (Some(_), Some(_)) => return (false, false),
+        }
+    }
+}
+
+/// 大文字小文字を区別しない文字列比較（ゼロアロケーション）。
+fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
 }
 
 fn build_search_item(app: &AppEntry, score: u32, icons_dir: &Path) -> SearchItem {
@@ -360,5 +526,151 @@ mod tests {
         assert_eq!(results[1].id, "m");
         assert_eq!(results[2].id, "a");
         assert_eq!(results[2].score, 0);
+    }
+
+    #[test]
+    fn exact_and_prefix_matches_outrank_fuzzy_matches() {
+        let mut engine = SearchEngine::new();
+        let apps = vec![
+            make_win32_app(
+                "fuzzy",
+                "Visual Studio Code",
+                &[],
+                r"C:\Apps\VSCode\vsc.exe",
+                None,
+            ),
+            make_win32_app(
+                "prefix",
+                "Code Runner",
+                &[],
+                r"C:\Apps\Runner\runner.exe",
+                None,
+            ),
+            make_win32_app("exact", "Code", &[], r"C:\Apps\Code\app.exe", None),
+        ];
+
+        let results =
+            engine.search_apps("code", &apps, &HashMap::new(), &ctx(10), Path::new("/icons"));
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].id, "exact");
+        assert_eq!(results[1].id, "prefix");
+        assert_eq!(results[2].id, "fuzzy");
+        assert!(results[0].score > results[1].score);
+        assert!(results[1].score > results[2].score);
+    }
+
+    #[test]
+    fn field_priority_prefers_name_over_alt_and_exec() {
+        let mut engine = SearchEngine::new();
+        let apps = vec![
+            make_win32_app("by_exec", "Editor Tool", &[], r"C:\Tools\nova.exe", None),
+            make_win32_app(
+                "by_alt",
+                "テキスト編集",
+                &["nova"],
+                r"C:\Tools\editor.exe",
+                None,
+            ),
+            make_win32_app("by_name", "Nova", &[], r"C:\Tools\app.exe", None),
+        ];
+
+        let results =
+            engine.search_apps("nova", &apps, &HashMap::new(), &ctx(10), Path::new("/icons"));
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].id, "by_name");
+        assert_eq!(results[1].id, "by_alt");
+        assert_eq!(results[2].id, "by_exec");
+    }
+
+    #[test]
+    fn empty_fields_and_blank_entries_are_safely_guarded() {
+        let mut engine = SearchEngine::new();
+        let blank_app = make_win32_app("blank", "   ", &["", "  "], "   ", None);
+
+        assert_eq!(engine.score_app("test", &blank_app, None, NOW), None);
+        assert_eq!(engine.score_app("   ", &blank_app, None, NOW), Some(0));
+
+        let empty_results =
+            engine.search_apps("test", &[], &HashMap::new(), &ctx(10), Path::new("/icons"));
+        assert!(empty_results.is_empty());
+
+        let zero_limit = engine.search_apps(
+            "test",
+            &[blank_app],
+            &HashMap::new(),
+            &ctx(0),
+            Path::new("/icons"),
+        );
+        assert!(zero_limit.is_empty());
+    }
+
+    #[test]
+    fn windows_exec_path_matches_filename_cleanly() {
+        let mut engine = SearchEngine::new();
+        let app = make_win32_app(
+            "win_code",
+            "Editor",
+            &[],
+            r"C:\Program Files\VSCode\Code.exe",
+            None,
+        );
+
+        assert!(engine.score_app("Code.exe", &app, None, NOW).is_some());
+        // ディレクトリ名部分には誤ってマッチしない
+        assert!(engine.score_app("Program Files", &app, None, NOW).is_none());
+    }
+
+    #[test]
+    fn search_300_apps_completes_within_10ms() {
+        use std::time::{Duration, Instant};
+
+        let mut engine = SearchEngine::new();
+        let mut apps = Vec::with_capacity(300);
+        let mut usage = HashMap::new();
+
+        for i in 0..300usize {
+            let id = format!("app_{i:03}");
+            let name = match i % 5 {
+                0 => format!("Visual Studio Code {i}"),
+                1 => format!("Browser Suite {i}"),
+                2 => format!("電卓ユーティリティ {i}"),
+                3 => format!("Terminal Multiplexer {i}"),
+                _ => format!("System Monitor {i}"),
+            };
+            let alt = format!("AliasApp{i}");
+            let exec = format!(r"C:\Program Files\Vendor{i}\app_{i:03}.exe");
+            apps.push(make_win32_app(&id, &name, &[&alt], &exec, Some("iconhash")));
+
+            if i % 4 == 0 {
+                usage.insert(
+                    id.clone(),
+                    UsageRecord {
+                        item_id: id,
+                        launch_count: (i as u64 % 20) + 1,
+                        last_used_at: NOW - (i as i64 * 1_000),
+                    },
+                );
+            }
+        }
+
+        let context = ctx(12);
+        let icons = Path::new("/icons");
+        let budget = Duration::from_millis(10);
+
+        for query in ["vsc", "browser", "電卓", "app_250", ""] {
+            let start = Instant::now();
+            let results = engine.search_apps(query, &apps, &usage, &context, icons);
+            let elapsed = start.elapsed();
+
+            assert!(
+                elapsed <= budget,
+                "query={query:?} took {elapsed:?}, exceeding 10ms budget"
+            );
+            assert!(
+                !results.is_empty(),
+                "query={query:?} should match at least one dummy app"
+            );
+            assert!(results.len() <= context.max_results);
+        }
     }
 }
