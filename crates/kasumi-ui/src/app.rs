@@ -588,7 +588,15 @@ impl KasumiApp {
 
             scrollable(list)
                 .id(self.results_scrollable_id.clone())
+                .width(Length::Fill)
                 .height(Length::Fill)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(6)
+                        .scroller_width(6)
+                        .margin(2)
+                        .spacing(8),
+                ))
                 .style(theme::result_scrollable)
                 .into()
         };
