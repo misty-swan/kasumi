@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
+/// Default global hotkey used when unset or blank.
+pub const DEFAULT_HOTKEY: &str = "Alt+Space";
+/// Default number of search results displayed.
+pub const DEFAULT_MAX_RESULTS: usize = 10;
+/// Upper bound for `max_results` to keep UI layout and rendering bounded.
+pub const MAX_ALLOWED_RESULTS: usize = 100;
+
 /// User configuration loaded from `config.toml`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
@@ -21,13 +28,47 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hotkey: "Alt+Space".to_string(),
+            hotkey: DEFAULT_HOTKEY.to_string(),
             ui_idle_timeout_secs: 300,
             extra_scan_dirs: Vec::new(),
             excluded_apps: Vec::new(),
-            max_results: 10,
+            max_results: DEFAULT_MAX_RESULTS,
             autostart: false,
         }
+    }
+}
+
+impl Config {
+    /// Normalizes and clamps user-edited config values to safe operational bounds.
+    ///
+    /// - Empty or whitespace-only `hotkey` falls back to [`DEFAULT_HOTKEY`].
+    /// - `max_results == 0` falls back to [`DEFAULT_MAX_RESULTS`], and values above
+    ///   [`MAX_ALLOWED_RESULTS`] are clamped to `100`.
+    /// - Blank entries in `excluded_apps` and `extra_scan_dirs` are removed.
+    pub fn sanitize(&mut self) {
+        let trimmed_hotkey = self.hotkey.trim();
+        if trimmed_hotkey.is_empty() {
+            self.hotkey = DEFAULT_HOTKEY.to_string();
+        } else if trimmed_hotkey.len() != self.hotkey.len() {
+            self.hotkey = trimmed_hotkey.to_string();
+        }
+
+        if self.max_results == 0 {
+            self.max_results = DEFAULT_MAX_RESULTS;
+        } else if self.max_results > MAX_ALLOWED_RESULTS {
+            self.max_results = MAX_ALLOWED_RESULTS;
+        }
+
+        self.excluded_apps = self
+            .excluded_apps
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        self.extra_scan_dirs
+            .retain(|p| !p.as_os_str().is_empty());
     }
 }
 
@@ -74,7 +115,11 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, CoreError> {
     };
 
     match fs::read_to_string(target) {
-        Ok(content) => Ok(toml::from_str(&content)?),
+        Ok(content) => {
+            let mut cfg: Config = toml::from_str(&content)?;
+            cfg.sanitize();
+            Ok(cfg)
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(Config::default()),
         Err(err) => Err(CoreError::Io(err)),
     }
@@ -153,5 +198,28 @@ mod tests {
         assert_eq!(reloaded, Config::default());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_clamps_and_falls_back_invalid_values() {
+        let mut cfg = Config {
+            hotkey: "   ".to_string(),
+            ui_idle_timeout_secs: 60,
+            extra_scan_dirs: vec![PathBuf::from(""), PathBuf::from("/apps")],
+            excluded_apps: vec![" ".to_string(), " Notepad ".to_string(), "".to_string()],
+            max_results: 0,
+            autostart: false,
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.hotkey, DEFAULT_HOTKEY);
+        assert_eq!(cfg.max_results, DEFAULT_MAX_RESULTS);
+        assert_eq!(cfg.extra_scan_dirs, vec![PathBuf::from("/apps")]);
+        assert_eq!(cfg.excluded_apps, vec!["Notepad".to_string()]);
+
+        cfg.hotkey = "  Ctrl+Space  ".to_string();
+        cfg.max_results = 500;
+        cfg.sanitize();
+        assert_eq!(cfg.hotkey, "Ctrl+Space");
+        assert_eq!(cfg.max_results, MAX_ALLOWED_RESULTS);
     }
 }

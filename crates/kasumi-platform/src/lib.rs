@@ -119,3 +119,42 @@ pub fn default_autostart_manager() -> Arc<dyn AutostartManager> {
         Arc::new(unix_stub::UnixStubAutostartManager::new())
     }
 }
+
+/// Attaches stdout/stderr to the parent console on Windows GUI-subsystem builds
+/// so CLI flags (`--help`, `--version`, `--enable-autostart`, etc.) still print
+/// output when invoked from PowerShell or cmd.exe.
+///
+/// No-op on non-Windows platforms.
+pub fn attach_parent_console() {
+    #[cfg(windows)]
+    {
+        windows::attach_parent_console();
+    }
+}
+
+/// RAII guard representing exclusive ownership of a single-instance daemon lock.
+#[cfg(windows)]
+pub use windows::SingleInstanceGuard;
+
+/// RAII guard stub for non-Windows platforms.
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct SingleInstanceGuard;
+
+/// Attempts to acquire a per-user single-instance lock for the given name.
+///
+/// Returns `Ok(Some(guard))` if this process is the only active instance, or
+/// `Ok(None)` if another instance is already running.
+pub fn try_acquire_single_instance(
+    name: &str,
+) -> Result<Option<SingleInstanceGuard>, PlatformError> {
+    #[cfg(windows)]
+    {
+        windows::try_acquire_single_instance(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Ok(Some(SingleInstanceGuard))
+    }
+}

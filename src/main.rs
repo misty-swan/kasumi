@@ -1,20 +1,13 @@
-// Windows リリースビルドで不要なコンソールウィンドウを抑止したい場合は、
-// 以下の属性を有効化する（開発時は tracing ログや CLI 出力の確認を容易にするため
-// デフォルトのコンソールサブシステムを維持している）。
-//
-// NOTE: `windows_subsystem = "windows"` を有効化すると、`--help` / `--version` や
-// `--enable-autostart` の標準出力が親コンソールに表示されなくなる。リリース時に
-// 有効化する場合は、ログのファイル出力や `AttachConsole(ATTACH_PARENT_PROCESS)` の
-// 併用を検討すること。
-//
-// #![cfg_attr(
-//     all(not(debug_assertions), target_os = "windows"),
-//     windows_subsystem = "windows"
-// )]
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Mutex;
 
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -123,7 +116,8 @@ OPTIONS:
     -h, --help             このヘルプメッセージを表示
 
 ENVIRONMENT:
-    RUST_LOG               ログレベル設定（既定: info。例: RUST_LOG=debug）"
+    RUST_LOG               ログレベル設定（既定: info。例: RUST_LOG=debug）
+    KASUMI_LOG_FILE        指定時はログをファイルへ追記出力（例: kasumi.log）"
     );
 }
 
@@ -131,13 +125,50 @@ fn init_tracing() {
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
+    if let Ok(log_path) = std::env::var("KASUMI_LOG_FILE") {
+        let trimmed = log_path.trim();
+        if !trimmed.is_empty() {
+            if let Ok(file) = OpenOptions::new().create(true).append(true).open(trimmed) {
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(env_filter)
+                    .with_target(true)
+                    .with_ansi(false)
+                    .with_writer(Mutex::new(file))
+                    .try_init();
+                return;
+            }
+        }
+    }
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_target(true)
         .try_init();
 }
 
+fn daemon_mutex_name() -> String {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".to_string());
+    format!("kasumi-daemon-{user}")
+}
+
 fn run_daemon_mode(config_path: Option<PathBuf>) -> Result<(), String> {
+    let mutex_name = daemon_mutex_name();
+    let _single_instance = match kasumi_platform::try_acquire_single_instance(&mutex_name) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            info!(
+                mutex = %mutex_name,
+                "Kasumi デーモンは既に起動しています。二重起動を終了します。"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(format!("多重起動防止ロックの取得に失敗しました: {err}"));
+        }
+    };
+
     info!(version = VERSION, ?config_path, "Kasumi デーモンを起動します");
 
     // デーモンプロセスでは GUI 初期化を一切行わず、Tokio ランタイム上で動作させる
@@ -182,6 +213,8 @@ fn run_disable_autostart() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    kasumi_platform::attach_parent_console();
+
     let cli = match parse_args(std::env::args_os()) {
         Ok(cli) => cli,
         Err(err) => {

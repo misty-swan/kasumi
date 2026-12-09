@@ -381,6 +381,11 @@ impl UiManager {
         let mut cmd = Command::new(exe);
         cmd.arg("--ui");
         cmd.stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.spawn()
     }
 }
