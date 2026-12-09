@@ -2,11 +2,14 @@ use std::ffi::c_void;
 
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::{BOOL, HWND};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext, ImmSetOpenStatus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, GetWindowLongW, IsIconic, SetForegroundWindow, SetWindowLongW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowLongW,
+    GetWindowThreadProcessId, IsIconic, SetForegroundWindow, SetWindowLongW, SetWindowPos,
+    ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
 use crate::traits::WindowHelper;
@@ -59,6 +62,40 @@ impl WindowHelper for WindowsWindowHelper {
                 SW_SHOW
             };
             let _ = ShowWindow(hwnd, cmd);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+
+            // Fast path: try direct SetForegroundWindow first.
+            if SetForegroundWindow(hwnd).as_bool() {
+                let _ = BringWindowToTop(hwnd);
+                return;
+            }
+
+            // Fallback: temporarily attach input queue to the current foreground
+            // thread so Windows permits foreground activation from a hotkey-triggered UI.
+            let fg_hwnd = GetForegroundWindow();
+            if !fg_hwnd.0.is_null() && fg_hwnd != hwnd {
+                let current_tid = GetCurrentThreadId();
+                let fg_tid = GetWindowThreadProcessId(fg_hwnd, None);
+                if fg_tid != 0 && fg_tid != current_tid {
+                    let attached = AttachThreadInput(current_tid, fg_tid, true).as_bool();
+                    let _ = BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    if attached {
+                        let _ = AttachThreadInput(current_tid, fg_tid, false);
+                    }
+                    return;
+                }
+            }
+
+            let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
         }
     }
@@ -88,7 +125,7 @@ impl WindowHelper for WindowsWindowHelper {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
         }

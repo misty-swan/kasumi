@@ -19,6 +19,10 @@ use crate::theme;
 pub const WINDOW_WIDTH: f32 = 640.0;
 pub const WINDOW_HEIGHT: f32 = 440.0;
 
+/// Ignore transient `Unfocused` events immediately after showing the window
+/// (e.g. during Win32 foreground handoff or hotkey modifier release).
+const UNFOCUS_GRACE_PERIOD: Duration = Duration::from_millis(400);
+
 /// Startup configuration passed into the Iced application.
 #[derive(Clone, Debug)]
 pub struct AppConfig {
@@ -50,7 +54,9 @@ pub struct KasumiApp {
     result_icons: Vec<Option<image::Handle>>,
     selected_index: usize,
     visible: bool,
+    shown_at: Option<Instant>,
     hidden_since: Option<Instant>,
+    tool_window_configured: bool,
     ui_idle_timeout_secs: u64,
     icon_cache: IconLruCache,
     icons_dir: PathBuf,
@@ -90,7 +96,9 @@ impl KasumiApp {
             result_icons: Vec::new(),
             selected_index: 0,
             visible: true,
+            shown_at: Some(Instant::now()),
             hidden_since: None,
+            tool_window_configured: false,
             ui_idle_timeout_secs: config.ui_idle_timeout_secs,
             icon_cache: IconLruCache::default(),
             icons_dir: config.icons_dir,
@@ -256,25 +264,41 @@ impl KasumiApp {
 
         match event {
             window::Event::Opened { .. } => {
+                self.shown_at = Some(Instant::now());
+                let needs_tool_window = !self.tool_window_configured;
+                self.tool_window_configured = true;
                 let helper = Arc::clone(&self.window_helper);
                 let platform_task = window::run_with_handle(id, move |handle| {
                     let raw = handle.as_raw();
-                    helper.configure_tool_window(raw);
+                    if needs_tool_window {
+                        helper.configure_tool_window(raw);
+                    }
+                    helper.force_foreground(raw);
                     helper.turn_off_ime(raw);
                 })
                 .map(|_| Message::NoOp);
 
                 Task::batch([
                     platform_task,
+                    window::gain_focus(id),
                     text_input::focus(self.search_input_id.clone()),
                 ])
             }
             window::Event::Unfocused => {
-                if self.visible {
-                    self.hide_window()
-                } else {
-                    Task::none()
+                if !self.visible {
+                    return Task::none();
                 }
+                if let Some(shown_at) = self.shown_at {
+                    if shown_at.elapsed() < UNFOCUS_GRACE_PERIOD {
+                        tracing::debug!(
+                            elapsed_ms = shown_at.elapsed().as_millis(),
+                            "ignoring transient Unfocused within grace period"
+                        );
+                        return Task::none();
+                    }
+                }
+                tracing::info!("kasumi-ui: hiding window on focus loss");
+                self.hide_window()
             }
             window::Event::CloseRequested => self.hide_window(),
             _ => Task::none(),
@@ -302,6 +326,7 @@ impl KasumiApp {
 
     fn show_window(&mut self) -> Task<Message> {
         self.visible = true;
+        self.shown_at = Some(Instant::now());
         self.hidden_since = None;
         self.query.clear();
         self.selected_index = 0;
@@ -311,23 +336,27 @@ impl KasumiApp {
 
         let helper = Arc::clone(&self.window_helper);
         let input_id = self.search_input_id.clone();
+        let needs_tool_window = !self.tool_window_configured;
+        self.tool_window_configured = true;
 
-        let window_task = self.with_window_id(move |id| {
+        self.with_window_id(move |id| {
             let helper = Arc::clone(&helper);
-            Task::batch([
-                window::change_mode(id, window::Mode::Windowed),
-                window::gain_focus(id),
-                window::run_with_handle(id, move |handle| {
-                    let raw = handle.as_raw();
-                    helper.configure_tool_window(raw);
-                    helper.turn_off_ime(raw);
-                    helper.force_foreground(raw);
-                })
-                .map(|_| Message::NoOp),
-            ])
-        });
-
-        Task::batch([window_task, text_input::focus(input_id)])
+            let input_id = input_id.clone();
+            window::change_mode(id, window::Mode::Windowed)
+                .chain(
+                    window::run_with_handle(id, move |handle| {
+                        let raw = handle.as_raw();
+                        if needs_tool_window {
+                            helper.configure_tool_window(raw);
+                        }
+                        helper.force_foreground(raw);
+                        helper.turn_off_ime(raw);
+                    })
+                    .map(|_| Message::NoOp),
+                )
+                .chain(window::gain_focus(id))
+                .chain(text_input::focus(input_id))
+        })
     }
 
     fn hide_window(&mut self) -> Task<Message> {
@@ -336,6 +365,7 @@ impl KasumiApp {
         }
 
         self.visible = false;
+        self.shown_at = None;
         self.hidden_since = Some(Instant::now());
         self.icon_cache.clear();
         self.result_icons.clear();
