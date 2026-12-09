@@ -25,6 +25,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+SetupIconFile=kasumi.ico
 UninstallDisplayIcon={app}\kasumi.exe
 CloseApplications=yes
 

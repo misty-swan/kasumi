@@ -148,6 +148,31 @@ pub trait AutostartManager: Send + Sync {
     fn is_enabled(&self) -> Result<bool, PlatformError>;
 }
 
+/// Actions triggered by user interaction with the system tray icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayAction {
+    /// Open or toggle the launcher window.
+    OpenLauncher,
+    /// Open the configuration file (`config.toml`) in the default editor.
+    OpenConfig,
+    /// Exit the Kasumi daemon cleanly.
+    Exit,
+}
+
+/// Handle returned by [`TrayIcon::start`] to remove the tray icon and stop its event loop.
+pub trait TrayHandle: Send {
+    fn stop(&self);
+}
+
+/// Manages a persistent system tray (notification area) icon and context menu.
+pub trait TrayIcon: Send + Sync {
+    fn start(
+        &self,
+        tooltip: &str,
+        on_action: Box<dyn Fn(TrayAction) + Send + Sync>,
+    ) -> Result<Box<dyn TrayHandle>, PlatformError>;
+}
+
 /// Watches application directories for filesystem changes using `notify`.
 pub struct FileWatcher {
     _watcher: RecommendedWatcher,

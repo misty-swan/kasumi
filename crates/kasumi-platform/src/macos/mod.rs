@@ -21,7 +21,7 @@ use raw_window_handle::RawWindowHandle;
 use crate::error::PlatformError;
 use crate::traits::{
     AppLauncher, AppScanner, AutostartManager, HotkeyHandle, HotkeyListener, HotkeySpec,
-    IconExtractor, WindowHelper,
+    IconExtractor, TrayAction, TrayHandle, TrayIcon, WindowHelper,
 };
 
 /// Stub application scanner for macOS.
@@ -204,5 +204,35 @@ impl AutostartManager for MacosAutostartManager {
 
     fn is_enabled(&self) -> Result<bool, PlatformError> {
         Ok(false)
+    }
+}
+
+/// Handle for a stub macOS system tray icon.
+pub struct MacosTrayHandle;
+
+impl TrayHandle for MacosTrayHandle {
+    fn stop(&self) {
+        tracing::debug!("MacosTrayHandle::stop is a no-op stub in v0.1");
+    }
+}
+
+/// Stub system tray icon for macOS (planned via `NSStatusBar` in v0.2+).
+#[derive(Debug, Default)]
+pub struct MacosTrayIcon;
+
+impl MacosTrayIcon {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl TrayIcon for MacosTrayIcon {
+    fn start(
+        &self,
+        _tooltip: &str,
+        _on_action: Box<dyn Fn(TrayAction) + Send + Sync>,
+    ) -> Result<Box<dyn TrayHandle>, PlatformError> {
+        tracing::debug!("MacosTrayIcon::start is a no-op stub in v0.1");
+        Ok(Box::new(MacosTrayHandle))
     }
 }

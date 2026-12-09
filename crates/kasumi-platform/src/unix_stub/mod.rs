@@ -12,7 +12,7 @@ use raw_window_handle::RawWindowHandle;
 use crate::error::PlatformError;
 use crate::traits::{
     AppLauncher, AppScanner, AutostartManager, HotkeyHandle, HotkeyListener, HotkeySpec,
-    IconExtractor, WindowHelper,
+    IconExtractor, TrayAction, TrayHandle, TrayIcon, WindowHelper,
 };
 
 /// Safe stub application scanner for Linux / Unix development environments.
@@ -192,5 +192,40 @@ impl AutostartManager for UnixStubAutostartManager {
 
     fn is_enabled(&self) -> Result<bool, PlatformError> {
         Ok(self.enabled.load(Ordering::SeqCst))
+    }
+}
+
+/// Handle for a stub Unix system tray icon.
+pub struct UnixStubTrayHandle {
+    stopped: AtomicBool,
+}
+
+impl TrayHandle for UnixStubTrayHandle {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        tracing::debug!("UnixStubTrayHandle::stop called");
+    }
+}
+
+/// Safe stub system tray icon for Linux / Unix development environments.
+#[derive(Debug, Default)]
+pub struct UnixStubTrayIcon;
+
+impl UnixStubTrayIcon {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl TrayIcon for UnixStubTrayIcon {
+    fn start(
+        &self,
+        tooltip: &str,
+        _on_action: Box<dyn Fn(TrayAction) + Send + Sync>,
+    ) -> Result<Box<dyn TrayHandle>, PlatformError> {
+        tracing::debug!(tooltip, "UnixStubTrayIcon::start registered stub handle");
+        Ok(Box::new(UnixStubTrayHandle {
+            stopped: AtomicBool::new(false),
+        }))
     }
 }

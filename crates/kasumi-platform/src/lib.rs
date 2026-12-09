@@ -21,7 +21,7 @@ use std::sync::Arc;
 pub use error::PlatformError;
 pub use traits::{
     should_exclude_entry, AppLauncher, AppScanner, AutostartManager, FileWatcher, HotkeyHandle,
-    HotkeyListener, HotkeySpec, IconExtractor, WindowHelper,
+    HotkeyListener, HotkeySpec, IconExtractor, TrayAction, TrayHandle, TrayIcon, WindowHelper,
 };
 
 /// Returns the default [`AppScanner`] for the current operating system.
@@ -117,6 +117,22 @@ pub fn default_autostart_manager() -> Arc<dyn AutostartManager> {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         Arc::new(unix_stub::UnixStubAutostartManager::new())
+    }
+}
+
+/// Returns the default [`TrayIcon`] for the current operating system.
+pub fn default_tray_icon() -> Arc<dyn TrayIcon> {
+    #[cfg(windows)]
+    {
+        Arc::new(windows::WindowsTrayIcon::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(macos::MacosTrayIcon::new())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Arc::new(unix_stub::UnixStubTrayIcon::new())
     }
 }
 

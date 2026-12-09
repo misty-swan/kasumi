@@ -24,7 +24,8 @@ use kasumi_core::db::Database;
 use kasumi_core::model::Provider;
 use kasumi_platform::{
     default_hotkey_listener, default_icon_extractor, default_launcher, default_scanner,
-    default_window_helper, should_exclude_entry, AppScanner, FileWatcher, HotkeyHandle, HotkeySpec,
+    default_tray_icon, default_window_helper, should_exclude_entry, AppScanner, FileWatcher,
+    HotkeyHandle, HotkeySpec, TrayAction, TrayHandle,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -85,6 +86,7 @@ pub async fn run_daemon(
     let launcher = default_launcher();
     let window_helper = default_window_helper();
     let hotkey_listener = default_hotkey_listener();
+    let tray_icon = default_tray_icon();
 
     let app_provider = Arc::new(AppProvider::new(
         initial_apps,
@@ -283,7 +285,65 @@ pub async fn run_daemon(
         })
     };
 
-    // 7. IPC サーバー起動と Ctrl+C によるクリーンシャットダウン待機
+    // 7. システムトレイアイコン登録とイベント処理
+    let (tray_tx, mut tray_rx) = mpsc::channel::<TrayAction>(8);
+    let tray_tooltip = format!("Kasumi ({})", config.hotkey);
+    let tray_handle: Option<Box<dyn TrayHandle>> = match tray_icon.start(
+        &tray_tooltip,
+        Box::new(move |action| {
+            let _ = tray_tx.try_send(action);
+        }),
+    ) {
+        Ok(handle) => {
+            tracing::info!("system tray icon registered");
+            Some(handle)
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to register system tray icon; continuing without tray"
+            );
+            None
+        }
+    };
+
+    let tray_task = {
+        let ui_manager = Arc::clone(&ui_manager);
+        let config_file_path = resolved_config_path.clone();
+        let shutdown_tx = shutdown_tx.clone();
+        let mut shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    action = tray_rx.recv() => {
+                        let Some(action) = action else {
+                            break;
+                        };
+                        match action {
+                            TrayAction::OpenLauncher => {
+                                ui_manager.handle_hotkey().await;
+                            }
+                            TrayAction::OpenConfig => {
+                                open_config_file(&config_file_path);
+                            }
+                            TrayAction::Exit => {
+                                tracing::info!("received Exit from system tray; shutting down kasumi daemon");
+                                let _ = shutdown_tx.send(true);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    // 8. IPC サーバー起動と Ctrl+C / トレイ終了によるクリーンシャットダウン待機
     let mut ipc_task = {
         let ipc_server = Arc::clone(&ipc_server);
         let shutdown_rx = shutdown_rx.clone();
@@ -326,11 +386,15 @@ pub async fn run_daemon(
     if let Some(handle) = hotkey_handle {
         handle.stop();
     }
+    if let Some(handle) = tray_handle {
+        handle.stop();
+    }
     drop(_file_watcher);
     ui_manager.shutdown().await;
 
     let _ = rescan_task.await;
     let _ = hotkey_task.await;
+    let _ = tray_task.await;
 
     if let Some(err) = ipc_error {
         return Err(Box::new(err));
@@ -412,5 +476,18 @@ async fn rescan_and_sync(
                 tracing::warn!(error = %join_err, "icon cache sync task panicked");
             }
         }
+    }
+}
+
+fn open_config_file(path: &std::path::Path) {
+    #[cfg(windows)]
+    let result = std::process::Command::new("explorer.exe").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open").arg(path).spawn();
+
+    if let Err(err) = result {
+        tracing::warn!(path = %path.display(), error = %err, "failed to open config file");
     }
 }
