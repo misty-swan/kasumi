@@ -64,17 +64,43 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+fn resolve_working_dir<'a>(exec_path: &'a Path, working_dir: Option<&'a Path>) -> Option<&'a Path> {
+    if let Some(dir) = working_dir {
+        if !dir.as_os_str().is_empty() && dir.is_dir() {
+            return Some(dir);
+        }
+    }
+
+    if exec_path.is_dir() {
+        return Some(exec_path);
+    }
+
+    exec_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
+}
+
 fn shell_execute(
     verb: PCWSTR,
+    verb_label: &str,
     file: &Path,
     params: Option<&str>,
     working_dir: Option<&Path>,
 ) -> Result<(), PlatformError> {
+    if file.as_os_str().is_empty() {
+        return Err(PlatformError::Os(format!(
+            "cannot execute '{verb_label}': target path is empty"
+        )));
+    }
+
     let file_wide = to_wide_null(file.as_os_str());
     let params_wide = params
-        .filter(|p| !p.trim().is_empty())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
         .map(|p| to_wide_null(OsStr::new(p)));
-    let dir_wide = working_dir.map(|d| to_wide_null(d.as_os_str()));
+    let dir_wide = working_dir
+        .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+        .map(|d| to_wide_null(d.as_os_str()));
 
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -91,13 +117,28 @@ fn shell_execute(
         ..Default::default()
     };
 
-    unsafe { ShellExecuteExW(&mut info) }
-        .map_err(|err| PlatformError::Os(format!("ShellExecuteExW failed: {err}")))
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|err| {
+        PlatformError::Os(format!(
+            "ShellExecuteExW('{verb_label}', '{}') failed: {err}",
+            file.display()
+        ))
+    })
 }
 
-fn activate_store_app(aumid: &str) -> Result<(), PlatformError> {
+fn activate_store_app(aumid: &str, args: Option<&str>) -> Result<(), PlatformError> {
+    let aumid = aumid.trim();
+    if aumid.is_empty() {
+        return Err(PlatformError::Os(
+            "cannot activate Store app: AUMID is empty".to_string(),
+        ));
+    }
+
     let _com = ComGuard::init_sta()?;
     let aumid_wide = to_wide_null(OsStr::new(aumid));
+    let args_wide = args
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| to_wide_null(OsStr::new(s)));
 
     let manager: IApplicationActivationManager =
         unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL) }.map_err(
@@ -109,7 +150,13 @@ fn activate_store_app(aumid: &str) -> Result<(), PlatformError> {
         )?;
 
     let _pid = unsafe {
-        manager.ActivateApplication(PCWSTR(aumid_wide.as_ptr()), PCWSTR::null(), AO_NONE)
+        manager.ActivateApplication(
+            PCWSTR(aumid_wide.as_ptr()),
+            args_wide
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            AO_NONE,
+        )
     }
     .map_err(|err| PlatformError::Os(format!("ActivateApplication('{aumid}') failed: {err}")))?;
 
@@ -118,53 +165,96 @@ fn activate_store_app(aumid: &str) -> Result<(), PlatformError> {
 
 impl AppLauncher for WindowsAppLauncher {
     fn launch(&self, entry: &AppEntry, elevated: bool) -> Result<(), PlatformError> {
-        if entry.source == AppSource::StoreApp || (entry.exec_path.is_none() && entry.aumid.is_some())
-        {
-            if let Some(aumid) = entry.aumid.as_deref() {
+        let aumid = entry
+            .aumid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if entry.source == AppSource::StoreApp || (entry.exec_path.is_none() && aumid.is_some()) {
+            if let Some(aumid) = aumid {
                 if elevated {
                     tracing::debug!(
                         "elevated launch is not supported for Store app '{aumid}'; launching normally"
                     );
                 }
-                return activate_store_app(aumid);
+                return activate_store_app(aumid, entry.launch_args.as_deref());
             }
         }
 
-        let exec_path = entry.exec_path.as_deref().ok_or_else(|| {
-            PlatformError::Os(format!(
-                "application '{}' has neither exec_path nor aumid",
-                entry.name
-            ))
-        })?;
+        let exec_path = entry
+            .exec_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                PlatformError::Os(format!(
+                    "application '{}' has neither a valid exec_path nor aumid",
+                    entry.name
+                ))
+            })?;
 
-        let verb = if elevated { w!("runas") } else { w!("open") };
+        let working_dir = resolve_working_dir(exec_path, entry.working_dir.as_deref());
+        let (verb, verb_label) = if elevated {
+            (w!("runas"), "runas")
+        } else {
+            (w!("open"), "open")
+        };
+
         shell_execute(
             verb,
+            verb_label,
             exec_path,
             entry.launch_args.as_deref(),
-            entry.working_dir.as_deref(),
+            working_dir,
         )
+        .map_err(|err| {
+            PlatformError::Os(format!(
+                "failed to launch '{}' ({}): {err}",
+                entry.name,
+                exec_path.display()
+            ))
+        })
     }
 
     fn open_install_dir(&self, entry: &AppEntry) -> Result<(), PlatformError> {
         let dir = entry
             .exec_path
             .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
             .and_then(|p| {
                 if p.is_dir() {
                     Some(p)
                 } else {
-                    p.parent().filter(|parent| !parent.as_os_str().is_empty())
+                    p.parent()
+                        .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
                 }
             })
-            .or(entry.working_dir.as_deref())
+            .or_else(|| {
+                entry
+                    .working_dir
+                    .as_deref()
+                    .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+            })
             .ok_or_else(|| {
-                PlatformError::Unsupported(format!(
-                    "cannot determine install directory for '{}'",
-                    entry.name
-                ))
+                if entry.source == AppSource::StoreApp {
+                    PlatformError::Unsupported(format!(
+                        "Store app '{}' does not expose a local install directory",
+                        entry.name
+                    ))
+                } else {
+                    PlatformError::Unsupported(format!(
+                        "cannot determine an existing install directory for '{}'",
+                        entry.name
+                    ))
+                }
             })?;
 
-        shell_execute(w!("open"), dir, None, None)
+        shell_execute(w!("open"), "open", dir, None, None).map_err(|err| {
+            PlatformError::Os(format!(
+                "failed to open install directory '{}' for '{}': {err}",
+                dir.display(),
+                entry.name
+            ))
+        })
     }
 }

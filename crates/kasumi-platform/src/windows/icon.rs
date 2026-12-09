@@ -118,7 +118,7 @@ struct MemoryDcGuard(HDC);
 
 impl MemoryDcGuard {
     fn create() -> Result<Self, PlatformError> {
-        let dc = unsafe { CreateCompatibleDC(None) };
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
         if dc.is_invalid() {
             return Err(PlatformError::Os("CreateCompatibleDC failed".to_string()));
         }
@@ -205,9 +205,13 @@ fn extract_store_icon_png(aumid: &str, size: u32) -> Result<Option<Vec<u8>>, Pla
     };
 
     let dc = MemoryDcGuard::create()?;
-    let Some((width, height, rgba)) = hbitmap_to_rgba(dc.as_hdc(), bitmap_guard.handle())? else {
+    let Some((width, height, mut rgba)) = hbitmap_to_rgba(dc.as_hdc(), bitmap_guard.handle())?
+    else {
         return Ok(None);
     };
+
+    // Guard against 24bpp / non-alpha bitmaps whose alpha byte is zeroed by GetDIBits.
+    fill_opaque_alpha_if_missing(&mut rgba);
 
     encode_rgba_to_png(width, height, rgba, size).map(Some)
 }
@@ -226,11 +230,12 @@ fn extract_win32_icon_png(path: &Path, size: u32) -> Result<Option<Vec<u8>>, Pla
             SHGFI_ICON | SHGFI_LARGEICON,
         )
     };
+    // Wrap immediately so any non-null HICON is always destroyed even on early return.
+    let icon_guard = HIconGuard::new(shfi.hIcon);
     if res == 0 {
         return Ok(None);
     }
-
-    let Some(icon_guard) = HIconGuard::new(shfi.hIcon) else {
+    let Some(icon_guard) = icon_guard else {
         return Ok(None);
     };
 
@@ -244,41 +249,120 @@ fn extract_win32_icon_png(path: &Path, size: u32) -> Result<Option<Vec<u8>>, Pla
 
     let dc = MemoryDcGuard::create()?;
 
-    let Some(color_bm) = color_guard else {
-        return Ok(None);
+    let (width, height, mut rgba) = match color_guard {
+        Some(ref color_bm) => {
+            let Some((w, h, pixels)) = hbitmap_to_rgba(dc.as_hdc(), color_bm.handle())? else {
+                return Ok(None);
+            };
+            (w, h, pixels)
+        }
+        None => {
+            // Monochrome icons store stacked AND (top half) and XOR (bottom half) masks in `hbmMask`.
+            let Some(ref mask_bm) = mask_guard else {
+                return Ok(None);
+            };
+            let Some((mw, mh, mask_rgba)) = hbitmap_to_rgba(dc.as_hdc(), mask_bm.handle())? else {
+                return Ok(None);
+            };
+            let Some((w, h, pixels)) = decode_monochrome_mask_icon(mw, mh, &mask_rgba) else {
+                return Ok(None);
+            };
+            return encode_rgba_to_png(w, h, pixels, size).map(Some);
+        }
     };
 
-    let Some((width, height, mut rgba)) = hbitmap_to_rgba(dc.as_hdc(), color_bm.handle())? else {
-        return Ok(None);
-    };
-
-    // Legacy Win32 icons without an alpha channel have all-zero alpha in `hbmColor`
-    // and store transparency in `hbmMask` (black = opaque, white = transparent).
-    if rgba.chunks_exact(4).all(|px| px[3] == 0) {
-        if let Some(mask_bm) = mask_guard {
+    // Legacy 24bpp / non-alpha Win32 icons return all-zero alpha bytes from `GetDIBits`.
+    // First try reconstructing transparency from `hbmMask` (black = opaque, white = transparent);
+    // if the mask is unavailable, mismatched, fails to read, or still leaves every pixel transparent
+    // while RGB data exists, fall back to opaque alpha (255).
+    if all_alpha_zero(&rgba) {
+        if let Some(ref mask_bm) = mask_guard {
             if let Ok(Some((mw, mh, mask_rgba))) = hbitmap_to_rgba(dc.as_hdc(), mask_bm.handle()) {
                 if mw == width && mh == height {
-                    for (px, mask_px) in rgba.chunks_exact_mut(4).zip(mask_rgba.chunks_exact(4)) {
-                        px[3] = if mask_px[0] == 0 && mask_px[1] == 0 && mask_px[2] == 0 {
-                            255
-                        } else {
-                            0
-                        };
-                    }
-                } else {
-                    for px in rgba.chunks_exact_mut(4) {
-                        px[3] = 255;
-                    }
+                    apply_mask_alpha(&mut rgba, &mask_rgba);
                 }
             }
-        } else {
-            for px in rgba.chunks_exact_mut(4) {
-                px[3] = 255;
-            }
         }
+        fill_opaque_alpha_if_missing(&mut rgba);
     }
 
     encode_rgba_to_png(width, height, rgba, size).map(Some)
+}
+
+/// Returns `true` when every pixel in an RGBA8 buffer has alpha == 0.
+fn all_alpha_zero(rgba: &[u8]) -> bool {
+    !rgba.is_empty() && rgba.chunks_exact(4).all(|px| px[3] == 0)
+}
+
+/// Returns `true` when at least one pixel in an RGBA8 buffer has a non-zero RGB channel.
+fn has_nonzero_rgb(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4)
+        .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+}
+
+/// Applies a monochrome icon mask (`hbmMask`, converted to RGBA8) to the alpha channel of `rgba`.
+/// Black mask pixels (`R == G == B == 0`) become opaque (`255`); all others become transparent (`0`).
+fn apply_mask_alpha(rgba: &mut [u8], mask_rgba: &[u8]) {
+    for (px, mask_px) in rgba.chunks_exact_mut(4).zip(mask_rgba.chunks_exact(4)) {
+        px[3] = if mask_px[0] == 0 && mask_px[1] == 0 && mask_px[2] == 0 {
+            255
+        } else {
+            0
+        };
+    }
+}
+
+/// If all pixels have alpha == 0 while non-zero RGB content is present, sets alpha to 255
+/// so legacy 24bpp / non-alpha icons are not rendered completely invisible.
+fn fill_opaque_alpha_if_missing(rgba: &mut [u8]) {
+    if all_alpha_zero(rgba) && has_nonzero_rgb(rgba) {
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+}
+
+/// Decodes a monochrome icon whose `hbmColor` is null and `hbmMask` holds stacked AND + XOR bitmaps.
+fn decode_monochrome_mask_icon(
+    mask_width: u32,
+    mask_height: u32,
+    mask_rgba: &[u8],
+) -> Option<(u32, u32, Vec<u8>)> {
+    if mask_width == 0 || mask_height < 2 || mask_height % 2 != 0 {
+        return None;
+    }
+    let icon_height = mask_height / 2;
+    let half_bytes = (mask_width as usize)
+        .checked_mul(icon_height as usize)?
+        .checked_mul(4)?;
+    if mask_rgba.len() < half_bytes.checked_mul(2)? {
+        return None;
+    }
+
+    let and_plane = &mask_rgba[..half_bytes];
+    let xor_plane = &mask_rgba[half_bytes..half_bytes * 2];
+    let mut out = vec![0u8; half_bytes];
+
+    for ((dst, and_px), xor_px) in out
+        .chunks_exact_mut(4)
+        .zip(and_plane.chunks_exact(4))
+        .zip(xor_plane.chunks_exact(4))
+    {
+        let opaque = and_px[0] == 0 && and_px[1] == 0 && and_px[2] == 0;
+        if opaque {
+            dst[0] = xor_px[0];
+            dst[1] = xor_px[1];
+            dst[2] = xor_px[2];
+            dst[3] = 255;
+        } else {
+            dst[0] = 0;
+            dst[1] = 0;
+            dst[2] = 0;
+            dst[3] = 0;
+        }
+    }
+
+    Some((mask_width, icon_height, out))
 }
 
 /// Reads an `HBITMAP` into a top-down RGBA8 pixel buffer via `GetDIBits`.
