@@ -1,0 +1,169 @@
+use serde::{de::DeserializeOwned, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::error::CoreError;
+use crate::model::{ExecuteOutcome, SearchItem};
+
+/// Maximum allowed IPC payload size (16 MiB) to guard against malformed frames.
+pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum UiToDaemon {
+    Search { seq: u64, query: String },
+    Execute { item_id: String, action_id: String },
+    WindowHidden,
+    ShutdownNotice,
+    Ping,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum DaemonToUi {
+    Show,
+    Hide,
+    SearchResults { seq: u64, items: Vec<SearchItem> },
+    ExecuteResult { outcome: ExecuteOutcome },
+    ConfigUpdated { ui_idle_timeout_secs: u64 },
+    Pong,
+}
+
+/// Returns the platform-specific IPC endpoint name/path.
+/// - Windows: `\\.\pipe\kasumi-ipc-<username>`
+/// - Unix/macOS: `<temp_dir>/kasumi-<username>.sock`
+pub fn ipc_endpoint() -> String {
+    let raw_user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".to_string());
+    let sanitized: String = raw_user
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    #[cfg(windows)]
+    {
+        format!(r"\\.\pipe\kasumi-ipc-{}", sanitized)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut path = std::env::temp_dir();
+        path.push(format!("kasumi-{}.sock", sanitized));
+        path.to_string_lossy().into_owned()
+    }
+}
+
+/// Encodes a message into a 4-byte big-endian length-prefixed postcard frame.
+pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, CoreError> {
+    let payload = postcard::to_allocvec(msg)?;
+    if payload.len() > MAX_FRAME_SIZE {
+        return Err(CoreError::Other(format!(
+            "IPC frame too large: {} bytes (max {})",
+            payload.len(),
+            MAX_FRAME_SIZE
+        )));
+    }
+    let len = payload.len() as u32;
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+/// Decodes a postcard payload (without the 4-byte length header).
+pub fn decode_frame<T: DeserializeOwned>(payload: &[u8]) -> Result<T, CoreError> {
+    Ok(postcard::from_bytes(payload)?)
+}
+
+/// Writes a length-prefixed postcard frame asynchronously.
+pub async fn write_frame<W, T>(writer: &mut W, msg: &T) -> Result<(), CoreError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let frame = encode_frame(msg)?;
+    writer.write_all(&frame).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads a length-prefixed postcard frame asynchronously.
+/// Returns `Ok(None)` cleanly on EOF before the 4-byte header.
+pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>, CoreError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(CoreError::Io(e)),
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_SIZE {
+        return Err(CoreError::Other(format!(
+            "incoming IPC frame too large: {} bytes (max {})",
+            len, MAX_FRAME_SIZE
+        )));
+    }
+
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    let msg = decode_frame(&payload)?;
+    Ok(Some(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Action, IconRef};
+    use std::path::PathBuf;
+
+    #[test]
+    fn roundtrip_sync_frame() {
+        let msg = UiToDaemon::Search {
+            seq: 42,
+            query: "firefox".to_string(),
+        };
+        let frame = encode_frame(&msg).expect("encode");
+        let len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        assert_eq!(len, frame.len() - 4);
+        let decoded: UiToDaemon = decode_frame(&frame[4..]).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[tokio::test]
+    async fn roundtrip_async_stream_and_eof() {
+        let original = DaemonToUi::SearchResults {
+            seq: 7,
+            items: vec![SearchItem {
+                id: "apps:1".to_string(),
+                provider_id: "apps".to_string(),
+                title: "Notepad".to_string(),
+                subtitle: Some("C:\\Windows\\notepad.exe".to_string()),
+                icon: Some(IconRef::CachePath(PathBuf::from("/tmp/icon.png"))),
+                score: 900,
+                actions: vec![Action {
+                    id: "launch".to_string(),
+                    label: "起動".to_string(),
+                }],
+            }],
+        };
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &original).await.expect("write");
+
+        let mut cursor = std::io::Cursor::new(buf);
+        let first: Option<DaemonToUi> = read_frame(&mut cursor).await.expect("read");
+        assert_eq!(first, Some(original));
+
+        let eof: Option<DaemonToUi> = read_frame(&mut cursor).await.expect("eof");
+        assert_eq!(eof, None);
+    }
+}

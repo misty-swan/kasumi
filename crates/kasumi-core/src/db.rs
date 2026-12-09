@@ -1,0 +1,394 @@
+//! SQLite 永続化レイヤー（アプリ一覧および Frecency 利用履歴）。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection};
+
+use crate::error::CoreError;
+use crate::model::{AppEntry, AppSource, UsageRecord};
+
+/// Kasumi のローカル状態（`apps` / `usage` テーブル）を管理する SQLite ラッパー。
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    /// 指定パスの SQLite データベースを開く。
+    ///
+    /// 親ディレクトリが存在しない場合は自動で作成し、WAL モード設定とテーブル初期化を行う。
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    /// テストや一時利用向けのインメモリ SQLite データベースを開く。
+    pub fn open_in_memory() -> Result<Self, CoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, CoreError> {
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS apps (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                alt_names TEXT NOT NULL,
+                exec_path TEXT,
+                launch_args TEXT,
+                working_dir TEXT,
+                aumid TEXT,
+                icon_hash TEXT,
+                source TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS usage (
+                item_id TEXT PRIMARY KEY,
+                launch_count INTEGER NOT NULL,
+                last_used_at INTEGER NOT NULL
+            );
+            ",
+        )?;
+        Ok(Self { conn })
+    }
+
+    /// アプリ一覧をトランザクション内で UPSERT する。
+    ///
+    /// 新しい `AppEntry` の `icon_hash` が `None` の場合は、既存の `icon_hash` を保持する。
+    pub fn upsert_apps(&mut self, apps: &[AppEntry]) -> Result<(), CoreError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "
+                INSERT INTO apps (
+                    id, name, alt_names, exec_path, launch_args,
+                    working_dir, aumid, icon_hash, source, updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    alt_names = excluded.alt_names,
+                    exec_path = excluded.exec_path,
+                    launch_args = excluded.launch_args,
+                    working_dir = excluded.working_dir,
+                    aumid = excluded.aumid,
+                    icon_hash = COALESCE(excluded.icon_hash, apps.icon_hash),
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                ",
+            )?;
+
+            for app in apps {
+                let alt_names = encode_alt_names(&app.alt_names);
+                let exec_path = path_to_string(app.exec_path.as_ref());
+                let working_dir = path_to_string(app.working_dir.as_ref());
+                stmt.execute(params![
+                    app.id,
+                    app.name,
+                    alt_names,
+                    exec_path,
+                    app.launch_args,
+                    working_dir,
+                    app.aumid,
+                    app.icon_hash,
+                    app.source.as_str(),
+                    app.updated_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// `apps` テーブルの内容をトランザクション内で全置換する。
+    ///
+    /// 同一 `id` の既存レコードに `icon_hash` が存在し、新しい `AppEntry.icon_hash` が `None` の場合は
+    /// 既存の `icon_hash` を引き継ぐ。
+    pub fn replace_apps(&mut self, apps: &[AppEntry]) -> Result<(), CoreError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut existing_icons: HashMap<String, String> = HashMap::new();
+            {
+                let mut select_stmt =
+                    tx.prepare("SELECT id, icon_hash FROM apps WHERE icon_hash IS NOT NULL")?;
+                let rows = select_stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, hash) = row?;
+                    existing_icons.insert(id, hash);
+                }
+            }
+
+            tx.execute("DELETE FROM apps", [])?;
+
+            let mut insert_stmt = tx.prepare(
+                "
+                INSERT INTO apps (
+                    id, name, alt_names, exec_path, launch_args,
+                    working_dir, aumid, icon_hash, source, updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ",
+            )?;
+
+            for app in apps {
+                let alt_names = encode_alt_names(&app.alt_names);
+                let exec_path = path_to_string(app.exec_path.as_ref());
+                let working_dir = path_to_string(app.working_dir.as_ref());
+                let icon_hash = app
+                    .icon_hash
+                    .as_deref()
+                    .or_else(|| existing_icons.get(&app.id).map(String::as_str));
+
+                insert_stmt.execute(params![
+                    app.id,
+                    app.name,
+                    alt_names,
+                    exec_path,
+                    app.launch_args,
+                    working_dir,
+                    app.aumid,
+                    icon_hash,
+                    app.source.as_str(),
+                    app.updated_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 保存されているすべての `AppEntry` を取得する。
+    pub fn list_apps(&self) -> Result<Vec<AppEntry>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT
+                id, name, alt_names, exec_path, launch_args,
+                working_dir, aumid, icon_hash, source, updated_at
+            FROM apps
+            ORDER BY name ASC, id ASC
+            ",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let alt_names_raw: String = row.get(2)?;
+            let exec_path_raw: Option<String> = row.get(3)?;
+            let working_dir_raw: Option<String> = row.get(5)?;
+            let source_raw: String = row.get(8)?;
+
+            Ok(AppEntry {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                alt_names: decode_alt_names(&alt_names_raw),
+                exec_path: exec_path_raw.map(PathBuf::from),
+                launch_args: row.get(4)?,
+                working_dir: working_dir_raw.map(PathBuf::from),
+                aumid: row.get(6)?,
+                icon_hash: row.get(7)?,
+                source: AppSource::from_str_lossy(&source_raw),
+                updated_at: row.get(9)?,
+            })
+        })?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    /// 指定したアプリの `icon_hash` を更新する。
+    pub fn update_icon_hash(&self, app_id: &str, icon_hash: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE apps SET icon_hash = ?1 WHERE id = ?2",
+            params![icon_hash, app_id],
+        )?;
+        Ok(())
+    }
+
+    /// アイテムの起動を記録し、`launch_count` を +1 した最新の `UsageRecord` を返す。
+    pub fn record_launch(&self, item_id: &str, now_unix: i64) -> Result<UsageRecord, CoreError> {
+        let record = self.conn.query_row(
+            "
+            INSERT INTO usage (item_id, launch_count, last_used_at)
+            VALUES (?1, 1, ?2)
+            ON CONFLICT(item_id) DO UPDATE SET
+                launch_count = launch_count + 1,
+                last_used_at = excluded.last_used_at
+            RETURNING item_id, launch_count, last_used_at
+            ",
+            params![item_id, now_unix],
+            |row| {
+                let count: i64 = row.get(1)?;
+                Ok(UsageRecord {
+                    item_id: row.get(0)?,
+                    launch_count: count.max(0) as u64,
+                    last_used_at: row.get(2)?,
+                })
+            },
+        )?;
+        Ok(record)
+    }
+
+    /// すべての利用履歴を `item_id -> UsageRecord` のマップとして読み込む。
+    pub fn load_all_usage(&self) -> Result<HashMap<String, UsageRecord>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT item_id, launch_count, last_used_at FROM usage")?;
+
+        let rows = stmt.query_map([], |row| {
+            let count: i64 = row.get(1)?;
+            Ok(UsageRecord {
+                item_id: row.get(0)?,
+                launch_count: count.max(0) as u64,
+                last_used_at: row.get(2)?,
+            })
+        })?;
+
+        let mut map = HashMap::new();
+        for row in rows {
+            let record = row?;
+            map.insert(record.item_id.clone(), record);
+        }
+        Ok(map)
+    }
+}
+
+fn encode_alt_names(alt_names: &[String]) -> String {
+    alt_names
+        .iter()
+        .map(|s| s.replace('\n', " "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn decode_alt_names(raw: &str) -> Vec<String> {
+    if raw.is_empty() {
+        Vec::new()
+    } else {
+        raw.split('\n')
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    }
+}
+
+fn path_to_string(path: Option<&PathBuf>) -> Option<String> {
+    path.map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_app(id: &str, name: &str, source: AppSource, icon_hash: Option<&str>) -> AppEntry {
+        AppEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            alt_names: vec!["Alias One".to_string(), "別名2".to_string()],
+            exec_path: Some(PathBuf::from(format!("/apps/{id}.exe"))),
+            launch_args: Some("--silent".to_string()),
+            working_dir: Some(PathBuf::from("/apps")),
+            aumid: if matches!(source, AppSource::StoreApp) {
+                Some(format!("Vendor.{id}!App"))
+            } else {
+                None
+            },
+            icon_hash: icon_hash.map(ToString::to_string),
+            source,
+            updated_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn upsert_and_list_apps_roundtrip() {
+        let mut db = Database::open_in_memory().unwrap();
+        let app1 = sample_app("vscode", "Visual Studio Code", AppSource::StartMenu, Some("hash1"));
+        let app2 = sample_app("calc", "電卓", AppSource::StoreApp, None);
+
+        db.upsert_apps(&[app1.clone(), app2.clone()]).unwrap();
+        let loaded = db.list_apps().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0], app1);
+        assert_eq!(loaded[1], app2);
+
+        // icon_hash が None の再 UPSERT でも既存の icon_hash が保持される
+        let mut updated_app1 = app1.clone();
+        updated_app1.name = "VS Code".to_string();
+        updated_app1.icon_hash = None;
+        db.upsert_apps(&[updated_app1]).unwrap();
+
+        let reloaded = db.list_apps().unwrap();
+        let vscode = reloaded.iter().find(|a| a.id == "vscode").unwrap();
+        assert_eq!(vscode.name, "VS Code");
+        assert_eq!(vscode.icon_hash.as_deref(), Some("hash1"));
+    }
+
+    #[test]
+    fn replace_apps_removes_stale_and_preserves_icon_hash() {
+        let mut db = Database::open_in_memory().unwrap();
+        let old_app = sample_app("old", "Old App", AppSource::StartMenu, Some("old_hash"));
+        let keep_app = sample_app("keep", "Keep App", AppSource::CustomDir, Some("keep_hash"));
+
+        db.upsert_apps(&[old_app, keep_app]).unwrap();
+
+        let keep_updated = sample_app("keep", "Keep App v2", AppSource::CustomDir, None);
+        let new_app = sample_app("new", "New App", AppSource::StoreApp, Some("new_hash"));
+        db.replace_apps(&[keep_updated, new_app]).unwrap();
+
+        let loaded = db.list_apps().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.iter().all(|a| a.id != "old"));
+
+        let keep = loaded.iter().find(|a| a.id == "keep").unwrap();
+        assert_eq!(keep.name, "Keep App v2");
+        assert_eq!(keep.icon_hash.as_deref(), Some("keep_hash"));
+
+        let added = loaded.iter().find(|a| a.id == "new").unwrap();
+        assert_eq!(added.icon_hash.as_deref(), Some("new_hash"));
+    }
+
+    #[test]
+    fn update_icon_hash_updates_target_row() {
+        let mut db = Database::open_in_memory().unwrap();
+        let app = sample_app("notepad", "Notepad", AppSource::StartMenu, None);
+        db.upsert_apps(&[app]).unwrap();
+
+        db.update_icon_hash("notepad", "sha256_deadbeef").unwrap();
+        let loaded = db.list_apps().unwrap();
+        assert_eq!(loaded[0].icon_hash.as_deref(), Some("sha256_deadbeef"));
+    }
+
+    #[test]
+    fn record_launch_and_load_all_usage() {
+        let db = Database::open_in_memory().unwrap();
+
+        let first = db.record_launch("vscode", 1_700_000_100).unwrap();
+        assert_eq!(first.item_id, "vscode");
+        assert_eq!(first.launch_count, 1);
+        assert_eq!(first.last_used_at, 1_700_000_100);
+
+        let second = db.record_launch("vscode", 1_700_000_500).unwrap();
+        assert_eq!(second.launch_count, 2);
+        assert_eq!(second.last_used_at, 1_700_000_500);
+
+        let other = db.record_launch("calc", 1_700_000_200).unwrap();
+        assert_eq!(other.launch_count, 1);
+
+        let all = db.load_all_usage().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all["vscode"], second);
+        assert_eq!(all["calc"], other);
+    }
+}
