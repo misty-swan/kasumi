@@ -1,5 +1,6 @@
 //! デーモン側 IPC サーバー（Windows Named Pipe / Unix Domain Socket）。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,11 +12,11 @@ use tokio::sync::{mpsc, watch};
 
 use crate::ui_manager::UiManager;
 
-/// UI プロセスとのバイナリ IPC 通信を受け持つサーバー。
+/// UI プロセスおよびワンショット CLI とのバイナリ IPC 通信を受け持つサーバー。
 pub struct IpcServer {
     providers: Arc<Vec<Arc<dyn Provider>>>,
     ui_manager: Arc<UiManager>,
-    max_results: usize,
+    max_results: Arc<AtomicUsize>,
 }
 
 impl IpcServer {
@@ -28,8 +29,18 @@ impl IpcServer {
         Self {
             providers,
             ui_manager,
-            max_results,
+            max_results: Arc::new(AtomicUsize::new(max_results)),
         }
+    }
+
+    /// 検索結果の最大返却件数を動的に更新する（設定ホットリロード用）。
+    pub fn set_max_results(&self, max_results: usize) {
+        self.max_results.store(max_results, Ordering::Relaxed);
+    }
+
+    /// 現在設定されている検索結果の最大返却件数を返す。
+    pub fn max_results(&self) -> usize {
+        self.max_results.load(Ordering::Relaxed)
     }
 
     /// OS に応じたトランスポートで IPC 待ち受けを開始し、`shutdown_rx` が `true` になるまで稼働する。
@@ -38,7 +49,7 @@ impl IpcServer {
         self.run_on_endpoint(&endpoint, shutdown_rx).await
     }
 
-    /// 指定したエンドポイントで IPC サーバーを起動する（テストからも利用可能）。
+    /// 指定したエンドポイントで IPC サーバーを起動する（Windows Named Pipe）。
     #[cfg(windows)]
     pub async fn run_on_endpoint(
         &self,
@@ -67,12 +78,11 @@ impl IpcServer {
                 res = server.connect() => {
                     res?;
                     let connected = server;
-                    // 次のクライアント接続に備えて即座に新しいパイプインスタンスを作成
                     server = ServerOptions::new().create(endpoint)?;
 
                     let providers = Arc::clone(&self.providers);
                     let ui_manager = Arc::clone(&self.ui_manager);
-                    let max_results = self.max_results;
+                    let max_results = Arc::clone(&self.max_results);
                     tokio::spawn(async move {
                         handle_connection(connected, providers, ui_manager, max_results).await;
                     });
@@ -129,7 +139,7 @@ impl IpcServer {
                         Ok((stream, _addr)) => {
                             let providers = Arc::clone(&self.providers);
                             let ui_manager = Arc::clone(&self.ui_manager);
-                            let max_results = self.max_results;
+                            let max_results = Arc::clone(&self.max_results);
                             tokio::spawn(async move {
                                 handle_connection(stream, providers, ui_manager, max_results).await;
                             });
@@ -152,7 +162,7 @@ async fn handle_connection<S>(
     stream: S,
     providers: Arc<Vec<Arc<dyn Provider>>>,
     ui_manager: Arc<UiManager>,
-    max_results: usize,
+    max_results: Arc<AtomicUsize>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -168,24 +178,42 @@ async fn handle_connection<S>(
         }
     });
 
-    let conn_id = ui_manager.attach_client(tx.clone()).await;
+    let mut attached_conn_id: Option<u64> = None;
 
     loop {
         let msg: UiToDaemon = match read_frame(&mut reader).await {
             Ok(Some(msg)) => msg,
             Ok(None) => {
-                tracing::debug!(conn_id, "IPC client closed connection cleanly");
+                tracing::debug!(?attached_conn_id, "IPC client closed connection cleanly");
                 break;
             }
             Err(err) => {
-                tracing::debug!(conn_id, error = %err, "IPC read_frame error");
+                tracing::debug!(?attached_conn_id, error = %err, "IPC read_frame error");
                 break;
             }
         };
 
         match msg {
+            UiToDaemon::RegisterUi => {
+                if attached_conn_id.is_none() {
+                    attached_conn_id = Some(ui_manager.attach_client(tx.clone()).await);
+                }
+            }
+            UiToDaemon::TriggerShow => {
+                ui_manager.show_launcher().await;
+                if tx.send(DaemonToUi::Pong).await.is_err() {
+                    break;
+                }
+            }
+            UiToDaemon::TriggerToggle => {
+                ui_manager.handle_hotkey().await;
+                if tx.send(DaemonToUi::Pong).await.is_err() {
+                    break;
+                }
+            }
             UiToDaemon::Search { seq, query } => {
-                let items = search_all_providers(&providers, &query, max_results);
+                let limit = max_results.load(Ordering::Relaxed);
+                let items = search_all_providers(&providers, &query, limit);
                 if tx
                     .send(DaemonToUi::SearchResults { seq, items })
                     .await
@@ -194,21 +222,33 @@ async fn handle_connection<S>(
                     break;
                 }
             }
-            UiToDaemon::Execute { item_id, action_id } => {
-                let outcome = execute_across_providers(&providers, &item_id, &action_id);
-                if tx
-                    .send(DaemonToUi::ExecuteResult { outcome })
-                    .await
-                    .is_err()
+            UiToDaemon::Execute {
+                item_id,
+                action_id,
+                query,
+            } => {
+                let reply = match execute_across_providers(&providers, &item_id, &action_id, &query)
                 {
+                    Ok(outcome) => DaemonToUi::ExecuteResult { outcome },
+                    Err(err) => DaemonToUi::ExecuteError {
+                        message: err.to_string(),
+                    },
+                };
+                if tx.send(reply).await.is_err() {
                     break;
                 }
             }
             UiToDaemon::WindowHidden => {
-                ui_manager.on_window_hidden().await;
+                if let Some(cid) = attached_conn_id {
+                    ui_manager.on_window_hidden_for(cid).await;
+                } else {
+                    ui_manager.on_window_hidden().await;
+                }
             }
             UiToDaemon::ShutdownNotice => {
-                ui_manager.on_shutdown_notice(conn_id).await;
+                if let Some(cid) = attached_conn_id {
+                    ui_manager.on_shutdown_notice(cid).await;
+                }
                 break;
             }
             UiToDaemon::Ping => {
@@ -219,7 +259,9 @@ async fn handle_connection<S>(
         }
     }
 
-    ui_manager.detach_client(conn_id).await;
+    if let Some(cid) = attached_conn_id {
+        ui_manager.detach_client(cid).await;
+    }
     drop(tx);
     let _ = writer_handle.await;
 }
@@ -230,6 +272,10 @@ pub fn search_all_providers(
     query: &str,
     max_results: usize,
 ) -> Vec<SearchItem> {
+    if max_results == 0 {
+        return Vec::new();
+    }
+
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -260,11 +306,17 @@ fn execute_across_providers(
     providers: &[Arc<dyn Provider>],
     item_id: &str,
     action_id: &str,
-) -> ExecuteOutcome {
+    query: &str,
+) -> Result<ExecuteOutcome, CoreError> {
+    let mut last_not_found: Option<CoreError> = None;
+
     for provider in providers {
-        match provider.execute(item_id, action_id) {
-            Ok(outcome) => return outcome,
-            Err(CoreError::NotFound(_)) => continue,
+        match provider.execute_with_query(item_id, action_id, query) {
+            Ok(outcome) => return Ok(outcome),
+            Err(err @ CoreError::NotFound(_)) => {
+                last_not_found = Some(err);
+                continue;
+            }
             Err(err) => {
                 tracing::warn!(
                     provider = provider.id(),
@@ -273,11 +325,13 @@ fn execute_across_providers(
                     error = %err,
                     "provider execute failed"
                 );
-                return ExecuteOutcome::KeepOpen;
+                return Err(err);
             }
         }
     }
 
     tracing::warn!(item_id, action_id, "no provider handled execute request");
-    ExecuteOutcome::KeepOpen
+    Err(last_not_found.unwrap_or_else(|| {
+        CoreError::NotFound(format!("対象アイテムが見つかりません: {item_id}"))
+    }))
 }

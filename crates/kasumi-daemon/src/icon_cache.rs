@@ -299,6 +299,7 @@ mod tests {
             icon_hash: None,
             source: AppSource::StartMenu,
             updated_at: 1_700_000_000,
+            shortcut_path: None,
         };
 
         let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
