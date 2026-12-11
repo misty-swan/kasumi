@@ -171,6 +171,16 @@ where
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::unbounded_channel::<UiToDaemon>();
 
+    if let Err(err) = write_frame(&mut writer, &UiToDaemon::RegisterUi).await {
+        tracing::warn!(
+            endpoint = %endpoint,
+            error = %err,
+            "failed to send RegisterUi handshake; closing IPC stream"
+        );
+        cleanup_session(&mut rx, &mut writer, endpoint).await;
+        return SessionEnd::TransportError;
+    }
+
     if output.send(IpcEvent::Connected(tx)).await.is_err() {
         tracing::debug!(
             endpoint = %endpoint,
@@ -333,5 +343,49 @@ mod tests {
         backoff.reset();
         assert_eq!(backoff.consecutive_failures(), 0);
         assert_eq!(backoff.next_delay(), INITIAL_RETRY_DELAY);
+    }
+
+    #[tokio::test]
+    async fn run_session_sends_register_ui_before_connected() {
+        use iced::futures::StreamExt;
+
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+        let (mut out_tx, mut out_rx) = iced::futures::channel::mpsc::channel(8);
+
+        let session_task =
+            tokio::spawn(async move { run_session(client_stream, "test-ep", &mut out_tx).await });
+
+        let first_msg = read_frame::<_, UiToDaemon>(&mut server_stream)
+            .await
+            .expect("frame decode")
+            .expect("non-eof");
+        assert_eq!(first_msg, UiToDaemon::RegisterUi);
+
+        let event = out_rx.next().await.expect("connected event");
+        let tx = match event {
+            IpcEvent::Connected(tx) => tx,
+            other => panic!("expected Connected, got {other:?}"),
+        };
+
+        tx.send(UiToDaemon::Ping).unwrap();
+        let ping = read_frame::<_, UiToDaemon>(&mut server_stream)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ping, UiToDaemon::Ping);
+
+        drop(server_stream);
+        assert_eq!(session_task.await.unwrap(), SessionEnd::PeerClosed);
+    }
+
+    #[tokio::test]
+    async fn run_session_returns_transport_error_if_register_write_fails() {
+        let (client_stream, server_stream) = tokio::io::duplex(16);
+        drop(server_stream);
+
+        let (mut out_tx, mut out_rx) = iced::futures::channel::mpsc::channel(8);
+        let end = run_session(client_stream, "broken-ep", &mut out_tx).await;
+        assert_eq!(end, SessionEnd::TransportError);
+        assert!(out_rx.try_recv().is_err());
     }
 }

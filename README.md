@@ -2,7 +2,7 @@
 
 低スペックな Windows PC でも軽く常駐する、Rust 製のアプリランチャーです。
 
-v0.1 は Windows 10 (21H2 以降) / Windows 11 (x86_64) を対象に、アプリの検索と起動に機能を絞っています。電卓やクリップボード履歴、プラグインなどは今後のバージョンで追加できる構造にしています。
+Windows 10 (21H2 以降) / Windows 11 (x86_64) を対象に、高速なアプリ検索・ローマ字検索・クエリ別学習に加え、ビルトイン電卓・URL/Web 検索・システムコマンド（`>`）を備えています。
 
 ## 特徴
 
@@ -47,59 +47,52 @@ v0.1 は Windows 10 (21H2 以降) / Windows 11 (x86_64) を対象に、アプリ
 .\kasumi.exe --disable-autostart
 ```
 
-## 基本操作
+## 基本操作・ビルトイン機能
 
 | キー | 動作 |
 | :--- | :--- |
-| `Alt + Space` | ランチャーの表示 / 非表示を切り替え（`config.toml` で変更可能） |
-| `↑` / `↓` または `Ctrl + P` / `Ctrl + N` | 候補を移動 |
-| `Enter` | 選択中のアプリを起動して閉じる |
-| `Esc` | ランチャーを閉じる（ウィンドウ外クリックでも自動で閉じます） |
+| `Alt + Space` | ランチャーの表示 / 非表示を切り替え（JIS `Muhenkan` / `Henkan` 等に変更可能） |
+| `↑` / `↓`, `Ctrl + P/N`, `Ctrl + K/J` | 候補を移動（単押しで先頭⇔末尾ループ、押しっぱなしで端停止） |
+| `PageUp` / `PageDown`, `Ctrl + Home/End` | 6 件スキップ移動 / 先頭・末尾ジャンプ |
+| `Enter` / `Alt + 1`〜`9` | 選択中（または 1〜9 番目）の候補を実行 |
+| `Tab` / `Ctrl + O` | セカンダリアクションメニューを展開・閉じる |
+| `Ctrl + Shift + Enter` | 管理者として実行 |
+| `Ctrl + Enter` / `Ctrl + Shift + C` | インストール先フォルダを開く / パス・結果・URL をコピー |
+| `Esc` / `Shift + Esc` / `Ctrl + U` | 2 段階 Esc（メニュー閉→クエリ消去→非表示）/ 即非表示 / クエリ全消去 |
+
+- **ローマ字・クエリ別学習:** ローマ字入力（例: `memo` → メモ帳）やシノニム検索に対応し、クエリごとの選択履歴（Query Affinity）を学習して次回から最上位に提示します。
+- **電卓・URL/Web 検索・システムコマンド:** 数式（`1980*1.1`, `0xff` 等）の即時計算、URL 直接起動や `g 検索語` / `? 検索語` での Web 検索、`>` プレフィックス（設定を開く、再スキャン、スリープ等）に対応しています。
 
 ## 設定ファイル（`config.toml`）
 
-設定ファイルは `%APPDATA%\kasumi\config.toml` に置きます（アプリ一覧の SQLite DB とアイコンキャッシュは `%LOCALAPPDATA%\kasumi\` に保存されます）。ファイルがない場合は既定値で動作します。
+`%APPDATA%\kasumi\config.toml` に配置します（保存時にホットリロードで即時反映、構文エラー時も既定値へ安全にフォールバック）。
 
 ```toml
-# ランチャーを呼び出すグローバルホットキー（既定: "Alt+Space"）
-hotkey = "Alt+Space"
-
-# 非表示のまま UI プロセスを終了するまでの秒数（既定: 300）
-ui_idle_timeout_secs = 300
-
-# スタートメニュー以外に追加でスキャンするフォルダ
-extra_scan_dirs = [
-    "C:\\PortableApps",
-]
-
-# 検索結果から除外するアプリ名（部分一致）
-excluded_apps = [
-    "Uninstall",
-]
-
-# 表示する候補の最大件数（既定: 10、上限: 100）
+hotkey = "Alt+Space"          # JIS キー単体 ("Muhenkan", "Henkan") も指定可能
+ui_idle_timeout_secs = 300    # 非表示 UI プロセスの自動終了秒数
+monitor_policy = "cursor"     # 表示モニター ("cursor" | "active_window" | "primary")
+reset_ime_on_show = true      # 表示時に IME を自動でオフにする
+web_fallback = true           # 0 件時に Web 検索フォールバック候補を表示
 max_results = 10
-
-# ログイン時の自動起動フラグ（既定: false）
 autostart = false
+extra_scan_dirs = ["C:\\PortableApps"]
+excluded_apps = ["Uninstall"]
+pinned_apps = ["Visual Studio Code"]
+
+[aliases]
+code = "Visual Studio Code"
 ```
 
 ## CLI オプション
 
-```text
-kasumi [MODE] [OPTIONS]
-```
-
 | オプション | 説明 |
 | :--- | :--- |
-| *（引数なし）* | 常駐デーモンとして起動（`--daemon` と同じ） |
-| `--daemon` | 常駐デーモンとして起動 |
-| `--ui` | 検索ウィンドウ UI を起動（通常はデーモンから自動起動） |
-| `--enable-autostart` | Windows ログイン時の自動起動を登録 |
-| `--disable-autostart` | Windows ログイン時の自動起動を解除 |
-| `--config <PATH>` | 読み込む `config.toml` のパスを指定 |
-| `-V`, `--version` | バージョンを表示 |
-| `-h`, `--help` | ヘルプを表示 |
+| *（引数なし）* | 未起動ならデーモン起動＋画面表示、常駐中ならランチャーを表示 |
+| `--daemon` | バックグラウンドでサイレント常駐（二重起動時は静かに終了） |
+| `--show` / `--toggle` | 常駐デーモンのランチャーを表示 / トグル（未起動時は起動＋表示） |
+| `--ui [--hidden]` | 検索ウィンドウ UI を起動（`--hidden` で非表示プリウォーム起動） |
+| `--enable-autostart` / `--disable-autostart` | Windows ログイン時の自動起動を登録 / 解除 |
+| `--config <PATH>` / `-V` / `-h` | 設定ファイル指定 / バージョン表示 / ヘルプ表示 |
 
 ## アーキテクチャ
 

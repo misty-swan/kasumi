@@ -9,27 +9,43 @@ use std::path::PathBuf;
 
 use crate::app::AppConfig;
 
-/// Entry point for the Kasumi UI process.
-///
-/// Loads configuration from `config_path` (or the default config location when `None`),
-/// connects to the daemon IPC endpoint, and starts the Iced event loop.
+/// Entry point for the Kasumi UI process (starts visible).
 pub fn run_ui(
     config_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let config = kasumi_core::load_config(config_path.as_deref())?;
+    run_ui_with_options(config_path, false)
+}
+
+/// Entry point for the Kasumi UI process with optional `--hidden` prewarm mode.
+///
+/// Uses [`kasumi_core::load_config_lenient`] so syntax errors in `config.toml`
+/// fall back safely to defaults instead of crashing the UI process.
+pub fn run_ui_with_options(
+    config_path: Option<PathBuf>,
+    start_hidden: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (config, warning) = kasumi_core::load_config_lenient(config_path.as_deref());
+    if let Some(warn_msg) = warning {
+        tracing::warn!("{warn_msg}");
+    }
+
     let endpoint = kasumi_core::ipc_endpoint();
     let icons_dir = kasumi_core::icons_dir();
 
     tracing::info!(
-        "starting kasumi-ui (endpoint={}, idle_timeout={}s)",
+        "starting kasumi-ui (endpoint={}, idle_timeout={}s, start_hidden={})",
         endpoint,
-        config.ui_idle_timeout_secs
+        config.ui_idle_timeout_secs,
+        start_hidden
     );
 
     app::run(AppConfig {
         endpoint,
         ui_idle_timeout_secs: config.ui_idle_timeout_secs,
         icons_dir,
+        reset_ime_on_show: config.reset_ime_on_show,
+        monitor_policy: config.monitor_policy,
+        start_hidden,
     })?;
 
     Ok(())

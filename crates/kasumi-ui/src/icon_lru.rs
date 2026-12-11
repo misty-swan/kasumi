@@ -135,6 +135,13 @@ impl IconLruCache {
         self.cache.clear();
     }
 
+    /// Trims the cache down to at most `max_entries` items by evicting least-recently-used icons.
+    pub fn trim_to(&mut self, max_entries: usize) {
+        while self.cache.len() > max_entries {
+            self.cache.pop_lru();
+        }
+    }
+
     /// Returns the number of currently cached icons.
     pub fn len(&self) -> usize {
         self.cache.len()
@@ -404,6 +411,42 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert!(!cache.contains(&a));
         assert!(cache.contains(&b));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_to_retains_hot_icons_and_evicts_oldest() {
+        let dir = temp_dir_for_test("trim-to");
+        let mut cache = IconLruCache::default();
+
+        let mut paths = Vec::new();
+        for i in 0..24 {
+            let p = dir.join(format!("hot_{i}.png"));
+            fs::write(&p, format!("icon-data-{i}")).unwrap();
+            assert!(cache.get_or_load(&p).is_some());
+            paths.push(p);
+        }
+        assert_eq!(cache.len(), 24);
+
+        // Promote `hot_0` so it survives trimming to 16 entries.
+        assert!(cache.get_or_load(&paths[0]).is_some());
+
+        cache.trim_to(16);
+        assert_eq!(cache.len(), 16);
+        assert!(cache.contains(&paths[0]));
+        for evicted in &paths[1..=8] {
+            assert!(!cache.contains(evicted));
+        }
+        for retained in &paths[9..24] {
+            assert!(cache.contains(retained));
+        }
+
+        // Trimming above current length is a no-op; trimming to 0 clears everything.
+        cache.trim_to(32);
+        assert_eq!(cache.len(), 16);
+        cache.trim_to(0);
+        assert!(cache.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -65,6 +65,27 @@ pub const BORDER_SUBTLE: Color = Color::from_rgb(
     0x3B as f32 / 255.0,
 );
 
+/// Outer window border color (`#3B4354`), tuned to stand out cleanly against dark editors/terminals.
+pub const BORDER_OUTER: Color = Color::from_rgb(
+    0x3B as f32 / 255.0,
+    0x43 as f32 / 255.0,
+    0x54 as f32 / 255.0,
+);
+
+/// Action menu panel background (`#1E222B`).
+pub const BG_ACTION_MENU: Color = Color::from_rgb(
+    0x1E as f32 / 255.0,
+    0x22 as f32 / 255.0,
+    0x2B as f32 / 255.0,
+);
+
+/// Error / failure message text color (`#F47A7A`).
+pub const DANGER_TEXT: Color = Color::from_rgb(
+    0xF4 as f32 / 255.0,
+    0x7A as f32 / 255.0,
+    0x7A as f32 / 255.0,
+);
+
 /// Constructs the dark minimal Kasumi [`Theme`].
 pub fn kasumi_theme() -> Theme {
     Theme::custom(
@@ -74,7 +95,7 @@ pub fn kasumi_theme() -> Theme {
             text: TEXT_PRIMARY,
             primary: ACCENT,
             success: Color::from_rgb(0.45, 0.80, 0.56),
-            danger: Color::from_rgb(0.90, 0.42, 0.42),
+            danger: DANGER_TEXT,
         },
     )
 }
@@ -88,7 +109,7 @@ pub fn root_container(_theme: &Theme) -> container::Style {
         background: Some(Background::Color(BG_PRIMARY)),
         text_color: Some(TEXT_PRIMARY),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: BORDER_OUTER,
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -201,5 +222,63 @@ pub fn result_scrollable(_theme: &Theme, status: scrollable::Status) -> scrollab
         vertical_rail: rail,
         horizontal_rail: rail,
         gap: None,
+    }
+}
+
+/// Inline secondary action palette container below the selected result row.
+pub fn action_menu_container(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_ACTION_MENU)),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_OUTER,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        shadow: Shadow::default(),
+    }
+}
+
+/// Style function for an individual row inside the inline secondary action menu.
+pub fn action_item_row(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let (bg, border_color) = if selected {
+            (
+                Some(Background::Color(BG_SELECTED)),
+                Color::from_rgba(ACCENT.r, ACCENT.g, ACCENT.b, 0.55),
+            )
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    (Some(Background::Color(BG_HOVER)), Color::TRANSPARENT)
+                }
+                button::Status::Active | button::Status::Disabled => (None, Color::TRANSPARENT),
+            }
+        };
+
+        button::Style {
+            background: bg,
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                color: border_color,
+                width: if selected { 1.0 } else { 0.0 },
+                radius: 6.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Subtle keycap badge style (`Alt+1`, `Tab`, `Ctrl+Enter`, etc.).
+pub fn shortcut_badge(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_INPUT)),
+        text_color: Some(TEXT_MUTED),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        shadow: Shadow::default(),
     }
 }
