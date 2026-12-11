@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection};
 
 use crate::error::CoreError;
-use crate::model::{AppEntry, AppSource, UsageRecord};
+use crate::model::{AppEntry, AppSource, QueryAffinityRecord, UsageRecord};
+use crate::search::normalize_query_key;
+
+const MAX_QUERY_AFFINITY_LEN: usize = 32;
+const MAX_QUERY_AFFINITY_ROWS: i64 = 1024;
 
 /// Kasumi のローカル状態（`apps` / `usage` テーブル）を管理する SQLite ラッパー。
 pub struct Database {
@@ -57,8 +61,33 @@ impl Database {
                 launch_count INTEGER NOT NULL,
                 last_used_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS query_affinity (
+                norm_query TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                select_count INTEGER NOT NULL,
+                last_used_at INTEGER NOT NULL,
+                PRIMARY KEY (norm_query, item_id)
+            );
             ",
         )?;
+
+        let has_shortcut_path = {
+            let mut stmt = conn.prepare("PRAGMA table_info(apps)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col?.eq_ignore_ascii_case("shortcut_path") {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_shortcut_path {
+            conn.execute("ALTER TABLE apps ADD COLUMN shortcut_path TEXT", [])?;
+        }
+
         Ok(Self { conn })
     }
 
@@ -76,9 +105,9 @@ impl Database {
                 "
                 INSERT INTO apps (
                     id, name, alt_names, exec_path, launch_args,
-                    working_dir, aumid, icon_hash, source, updated_at
+                    working_dir, aumid, icon_hash, source, updated_at, shortcut_path
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     alt_names = excluded.alt_names,
@@ -88,7 +117,8 @@ impl Database {
                     aumid = excluded.aumid,
                     icon_hash = COALESCE(excluded.icon_hash, apps.icon_hash),
                     source = excluded.source,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    shortcut_path = excluded.shortcut_path
                 ",
             )?;
 
@@ -96,6 +126,7 @@ impl Database {
                 let alt_names = encode_alt_names(&app.alt_names);
                 let exec_path = path_to_string(app.exec_path.as_ref());
                 let working_dir = path_to_string(app.working_dir.as_ref());
+                let shortcut_path = path_to_string(app.shortcut_path.as_ref());
                 stmt.execute(params![
                     app.id,
                     app.name,
@@ -107,6 +138,7 @@ impl Database {
                     app.icon_hash,
                     app.source.as_str(),
                     app.updated_at,
+                    shortcut_path,
                 ])?;
             }
         }
@@ -147,9 +179,9 @@ impl Database {
                 "
                 INSERT INTO apps (
                     id, name, alt_names, exec_path, launch_args,
-                    working_dir, aumid, icon_hash, source, updated_at
+                    working_dir, aumid, icon_hash, source, updated_at, shortcut_path
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     alt_names = excluded.alt_names,
@@ -159,7 +191,8 @@ impl Database {
                     aumid = excluded.aumid,
                     icon_hash = COALESCE(excluded.icon_hash, apps.icon_hash),
                     source = excluded.source,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    shortcut_path = excluded.shortcut_path
                 ",
             )?;
 
@@ -167,6 +200,7 @@ impl Database {
                 let alt_names = encode_alt_names(&app.alt_names);
                 let exec_path = path_to_string(app.exec_path.as_ref());
                 let working_dir = path_to_string(app.working_dir.as_ref());
+                let shortcut_path = path_to_string(app.shortcut_path.as_ref());
                 let icon_hash = app
                     .icon_hash
                     .as_deref()
@@ -183,6 +217,7 @@ impl Database {
                     icon_hash,
                     app.source.as_str(),
                     app.updated_at,
+                    shortcut_path,
                 ])?;
             }
         }
@@ -196,7 +231,7 @@ impl Database {
             "
             SELECT
                 id, name, alt_names, exec_path, launch_args,
-                working_dir, aumid, icon_hash, source, updated_at
+                working_dir, aumid, icon_hash, source, updated_at, shortcut_path
             FROM apps
             ORDER BY name ASC, id ASC
             ",
@@ -207,6 +242,7 @@ impl Database {
             let exec_path_raw: Option<String> = row.get(3)?;
             let working_dir_raw: Option<String> = row.get(5)?;
             let source_raw: String = row.get(8)?;
+            let shortcut_path_raw: Option<String> = row.get(10)?;
 
             Ok(AppEntry {
                 id: row.get(0)?,
@@ -219,6 +255,7 @@ impl Database {
                 icon_hash: row.get(7)?,
                 source: AppSource::from_str_lossy(&source_raw),
                 updated_at: row.get(9)?,
+                shortcut_path: shortcut_path_raw.map(PathBuf::from),
             })
         })?;
 
@@ -283,6 +320,91 @@ impl Database {
         }
         Ok(map)
     }
+
+    /// クエリに対するアイテム選択を記録し、1024 件を超えた古いレコードを削除する。
+    pub fn record_query_affinity(
+        &self,
+        norm_query: &str,
+        item_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<QueryAffinityRecord>, CoreError> {
+        let normalized = normalize_query_key(norm_query);
+        let key: String = normalized.chars().take(MAX_QUERY_AFFINITY_LEN).collect();
+        if key.is_empty() || item_id.trim().is_empty() {
+            return Ok(None);
+        }
+
+        let record = {
+            let mut stmt = self.conn.prepare_cached(
+                "
+                INSERT INTO query_affinity (norm_query, item_id, select_count, last_used_at)
+                VALUES (?1, ?2, 1, ?3)
+                ON CONFLICT(norm_query, item_id) DO UPDATE SET
+                    select_count = select_count + 1,
+                    last_used_at = excluded.last_used_at
+                RETURNING norm_query, item_id, select_count, last_used_at
+                ",
+            )?;
+            stmt.query_row(params![key, item_id, now_unix], |row| {
+                let count: i64 = row.get(2)?;
+                Ok(QueryAffinityRecord {
+                    norm_query: row.get(0)?,
+                    item_id: row.get(1)?,
+                    select_count: count.max(0) as u64,
+                    last_used_at: row.get(3)?,
+                })
+            })?
+        };
+
+        let total: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM query_affinity", [], |r| r.get(0))?;
+        if total > MAX_QUERY_AFFINITY_ROWS {
+            let excess = total - MAX_QUERY_AFFINITY_ROWS;
+            self.conn.execute(
+                "
+                DELETE FROM query_affinity
+                WHERE rowid IN (
+                    SELECT rowid FROM query_affinity
+                    ORDER BY last_used_at ASC, select_count ASC, rowid ASC
+                    LIMIT ?1
+                )
+                ",
+                params![excess],
+            )?;
+        }
+
+        Ok(Some(record))
+    }
+
+    /// すべてのクエリ親和性履歴を `norm_query -> Vec<QueryAffinityRecord>` として読み込む。
+    pub fn load_all_query_affinity(
+        &self,
+    ) -> Result<HashMap<String, Vec<QueryAffinityRecord>>, CoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT norm_query, item_id, select_count, last_used_at
+            FROM query_affinity
+            ORDER BY select_count DESC, last_used_at DESC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let count: i64 = row.get(2)?;
+            Ok(QueryAffinityRecord {
+                norm_query: row.get(0)?,
+                item_id: row.get(1)?,
+                select_count: count.max(0) as u64,
+                last_used_at: row.get(3)?,
+            })
+        })?;
+
+        let mut map: HashMap<String, Vec<QueryAffinityRecord>> = HashMap::new();
+        for row in rows {
+            let rec = row?;
+            map.entry(rec.norm_query.clone()).or_default().push(rec);
+        }
+        Ok(map)
+    }
 }
 
 fn encode_alt_names(alt_names: &[String]) -> String {
@@ -329,6 +451,7 @@ mod tests {
             icon_hash: icon_hash.map(ToString::to_string),
             source,
             updated_at: 1_700_000_000,
+            shortcut_path: Some(PathBuf::from(format!("/shortcuts/{id}.lnk"))),
         }
     }
 
@@ -411,5 +534,37 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all["vscode"], second);
         assert_eq!(all["calc"], other);
+    }
+
+    #[test]
+    fn legacy_migration_and_query_affinity_pruning() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE apps (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, alt_names TEXT NOT NULL,
+                exec_path TEXT, launch_args TEXT, working_dir TEXT,
+                aumid TEXT, icon_hash TEXT, source TEXT NOT NULL, updated_at INTEGER NOT NULL
+            );
+            INSERT INTO apps VALUES ('legacy', 'Legacy', '', NULL, NULL, NULL, NULL, NULL, 'start_menu', 1);",
+        )
+        .unwrap();
+        let db = Database::init(conn).unwrap();
+        let apps = db.list_apps().unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].shortcut_path, None);
+
+        assert_eq!(db.record_query_affinity("   ", "vscode", 100).unwrap(), None);
+        let long_q = "あ".repeat(40);
+        let rec = db.record_query_affinity(&long_q, "vscode", 100).unwrap().unwrap();
+        assert_eq!(rec.norm_query.chars().count(), 32);
+
+        for i in 0..1030 {
+            db.record_query_affinity(&format!("q_{i}"), "app", 1_000 + i).unwrap();
+        }
+        let all = db.load_all_query_affinity().unwrap();
+        let total_rows: usize = all.values().map(Vec::len).sum();
+        assert_eq!(total_rows, 1024);
+        assert!(!all.contains_key(&rec.norm_query));
+        assert!(all.contains_key("q_1029"));
     }
 }

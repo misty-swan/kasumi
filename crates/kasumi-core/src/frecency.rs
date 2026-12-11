@@ -1,54 +1,105 @@
-//! Frecency（頻度 × 新しさ）スコア計算モジュール。
+//! Frecency（頻度 × 新しさ）および Query-Item Affinity スコア計算モジュール。
 
-/// 24 時間（秒）
-const SECS_24H: i64 = 86_400;
-/// 7 日間（秒）
-const SECS_7D: i64 = 604_800;
-/// 30 日間（秒）
-const SECS_30D: i64 = 2_592_000;
+/// 指数減衰の半減期: 72 時間（秒）。
+const HALF_LIFE_SECS: f64 = 72.0 * 3600.0;
+/// 直近の短期リセンシーブースト対象ウィンドウ: 1 時間（秒）。
+const RECENT_BOOST_WINDOW_SECS: f64 = 3600.0;
 
-/// 経過時間に応じた減衰係数を返す。
-///
-/// - 直近 24 時間以内 (`<= 86_400` 秒): `4.0`
-/// - 7 日以内 (`<= 604_800` 秒): `2.0`
-/// - 30 日以内 (`<= 2_592_000` 秒): `1.0`
-/// - それ以前: `0.5`
-///
-/// `last_used_at > now_unix`（時計のずれ等）の場合は経過時間 0 とみなし `4.0` を返す。
+/// クエリ検索時に加算される Frecency ボーナスの上限（`EXACT_MATCH_BONUS = 120` 未満）。
+pub const MAX_FRECENCY_QUERY_BONUS: u32 = 100;
+/// 空クエリ時ソート用スコアの上限（`pinned_apps` 用のヘッドルームを確保）。
+pub const MAX_FRECENCY_EMPTY_SCORE: u32 = u32::MAX / 2;
+/// クエリ親和性ボーナスの上限（完全一致）。
+pub const MAX_EXACT_AFFINITY_BONUS: u32 = 260;
+/// クエリ親和性ボーナスの上限（前方一致）。
+pub const MAX_PREFIX_AFFINITY_BONUS: u32 = 110;
+
+/// 72時間半減期の連続指数減衰と直近1時間以内の短期ブースト（最大 +1.0）から減衰係数を返す。
 pub fn decay_weight(last_used_at: i64, now_unix: i64) -> f64 {
-    let elapsed = now_unix.saturating_sub(last_used_at).max(0);
-    if elapsed <= SECS_24H {
-        4.0
-    } else if elapsed <= SECS_7D {
-        2.0
-    } else if elapsed <= SECS_30D {
-        1.0
+    let elapsed: f64 = if last_used_at >= now_unix {
+        0.0
     } else {
-        0.5
-    }
+        ((now_unix as i128) - (last_used_at as i128)) as f64
+    };
+
+    let base_decay = (-std::f64::consts::LN_2 * (elapsed / HALF_LIFE_SECS)).exp();
+    let recent_boost = if elapsed < RECENT_BOOST_WINDOW_SECS {
+        1.0 - (elapsed / RECENT_BOOST_WINDOW_SECS)
+    } else {
+        0.0
+    };
+    base_decay + recent_boost
 }
 
-/// 起動回数と最終利用時刻から Frecency スコアを算出する。
+/// 起動回数と最終利用時刻から連続 Frecency スコアを算出する。
 pub fn frecency_score(launch_count: u64, last_used_at: i64, now_unix: i64) -> f64 {
     if launch_count == 0 {
         return 0.0;
     }
-    launch_count as f64 * decay_weight(last_used_at, now_unix)
+    (launch_count as f64) * decay_weight(last_used_at, now_unix)
 }
 
-/// ファジーマッチスコアに加算する Frecency ボーナスを算出する。
-///
-/// `frecency_score` にスケーリング係数 `10.0` を掛け、`u32::MAX` でクランプして返す。
+/// ファジーマッチスコアに加算する対数キャップ付き Frecency ボーナスを算出する。
 pub fn frecency_bonus(launch_count: u64, last_used_at: i64, now_unix: i64) -> u32 {
     let score = frecency_score(launch_count, last_used_at, now_unix);
     if !score.is_finite() || score <= 0.0 {
         return 0;
     }
-    let scaled = score * 10.0;
-    if !scaled.is_finite() || scaled >= u32::MAX as f64 {
-        return u32::MAX;
+    let scaled = (22.0 * (1.0 + score).ln()).round();
+    if !scaled.is_finite() || scaled <= 0.0 {
+        return 0;
     }
-    scaled as u32
+    if scaled >= MAX_FRECENCY_QUERY_BONUS as f64 {
+        MAX_FRECENCY_QUERY_BONUS
+    } else {
+        scaled as u32
+    }
+}
+
+/// 空クエリ時ソート用の広レンジ Frecency スコア（上限 `u32::MAX / 2`）を算出する。
+pub fn frecency_empty_score(launch_count: u64, last_used_at: i64, now_unix: i64) -> u32 {
+    if launch_count == 0 {
+        return 0;
+    }
+    let score = frecency_score(launch_count, last_used_at, now_unix);
+    if !score.is_finite() || score <= 0.0 {
+        return 1;
+    }
+    let scaled = (score * 10_000.0).round();
+    if !scaled.is_finite() || scaled >= MAX_FRECENCY_EMPTY_SCORE as f64 {
+        MAX_FRECENCY_EMPTY_SCORE
+    } else {
+        (scaled as u32).max(1)
+    }
+}
+
+/// クエリ・アイテム親和性（選択履歴）ボーナスを算出する（完全一致: 最大260、前方一致: 最大110）。
+pub fn query_affinity_bonus(
+    select_count: u64,
+    last_used_at: i64,
+    now_unix: i64,
+    is_exact_query: bool,
+) -> u32 {
+    if select_count == 0 {
+        return 0;
+    }
+    let effective = (select_count as f64) * decay_weight(last_used_at, now_unix);
+    if !effective.is_finite() || effective <= 0.0 {
+        return 0;
+    }
+    let (factor, cap) = if is_exact_query {
+        (75.0, MAX_EXACT_AFFINITY_BONUS)
+    } else {
+        (32.0, MAX_PREFIX_AFFINITY_BONUS)
+    };
+    let scaled = (factor * (1.0 + effective).ln()).round();
+    if !scaled.is_finite() || scaled <= 0.0 {
+        0
+    } else if scaled >= cap as f64 {
+        cap
+    } else {
+        scaled as u32
+    }
 }
 
 #[cfg(test)]
@@ -56,91 +107,62 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_700_000_000;
+    const SECS_1H: i64 = 3_600;
+    const SECS_72H: i64 = 72 * 3_600;
+    const SECS_30D: i64 = 30 * 86_400;
 
     #[test]
-    fn decay_weight_boundaries() {
-        // 直近 24 時間以内
-        assert_eq!(decay_weight(NOW, NOW), 4.0);
-        assert_eq!(decay_weight(NOW - 1, NOW), 4.0);
-        assert_eq!(decay_weight(NOW - SECS_24H, NOW), 4.0);
+    fn continuous_decay_and_recent_boost() {
+        let w_now = decay_weight(NOW, NOW);
+        let w_30m = decay_weight(NOW - 1_800, NOW);
+        let w_1h = decay_weight(NOW - SECS_1H, NOW);
+        let w_72h = decay_weight(NOW - SECS_72H, NOW);
+        let w_144h = decay_weight(NOW - 2 * SECS_72H, NOW);
 
-        // 24 時間超 〜 7 日以内
-        assert_eq!(decay_weight(NOW - SECS_24H - 1, NOW), 2.0);
-        assert_eq!(decay_weight(NOW - SECS_7D, NOW), 2.0);
+        assert!((w_now - 2.0).abs() < 1e-9);
+        assert!(w_now > w_30m && w_30m > w_1h);
+        assert!((w_72h - 0.5).abs() < 1e-6);
+        assert!((w_144h - 0.25).abs() < 1e-6);
 
-        // 7 日超 〜 30 日以内
-        assert_eq!(decay_weight(NOW - SECS_7D - 1, NOW), 1.0);
-        assert_eq!(decay_weight(NOW - SECS_30D, NOW), 1.0);
-
-        // 30 日超
-        assert_eq!(decay_weight(NOW - SECS_30D - 1, NOW), 0.5);
-        assert_eq!(decay_weight(0, NOW), 0.5);
+        // 時計ずれ（未来時刻）やオーバーフロー境界
+        assert!((decay_weight(NOW + 9999, NOW) - 2.0).abs() < 1e-9);
+        assert!((decay_weight(i64::MAX, i64::MIN) - 2.0).abs() < 1e-9);
+        assert!(decay_weight(i64::MIN, i64::MAX) >= 0.0);
     }
 
     #[test]
-    fn decay_weight_handles_future_timestamp_and_overflow() {
-        assert_eq!(decay_weight(NOW + 1, NOW), 4.0);
-        assert_eq!(decay_weight(NOW + 3600, NOW), 4.0);
-        assert_eq!(decay_weight(i64::MAX, NOW), 4.0);
-        assert_eq!(decay_weight(i64::MAX, i64::MIN), 4.0);
-        assert_eq!(decay_weight(i64::MIN, i64::MAX), 0.5);
-        assert_eq!(decay_weight(i64::MIN, i64::MIN), 4.0);
-        assert_eq!(decay_weight(i64::MAX, i64::MAX), 4.0);
-        // 負のタイムスタンプ（Unix epoch 以前）でも安全に減衰計算できる
-        assert_eq!(decay_weight(-100, 0), 4.0);
-        assert_eq!(decay_weight(-SECS_30D - 1, 0), 0.5);
-    }
-
-    #[test]
-    fn frecency_score_calculation() {
-        assert_eq!(frecency_score(0, NOW, NOW), 0.0);
-        assert_eq!(frecency_score(0, i64::MAX, i64::MIN), 0.0);
-        assert_eq!(frecency_score(0, i64::MIN, i64::MAX), 0.0);
-        assert_eq!(frecency_score(5, NOW - 100, NOW), 20.0);
-        assert_eq!(frecency_score(5, NOW - SECS_7D, NOW), 10.0);
-        assert_eq!(frecency_score(5, NOW - SECS_30D, NOW), 5.0);
-        assert_eq!(frecency_score(5, NOW - SECS_30D - 10, NOW), 2.5);
-    }
-
-    #[test]
-    fn frecency_score_handles_extreme_launch_counts() {
-        let max_recent = frecency_score(u64::MAX, NOW, NOW);
-        let max_stale = frecency_score(u64::MAX, NOW - SECS_30D - 1, NOW);
-        let max_future = frecency_score(u64::MAX, i64::MAX, NOW);
-
-        assert!(max_recent.is_finite() && max_recent > 0.0);
-        assert!(max_stale.is_finite() && max_stale > 0.0);
-        assert_eq!(max_future, max_recent);
-        assert!(max_recent > max_stale);
-    }
-
-    #[test]
-    fn frecency_score_prefers_recent_over_stale() {
-        // 直近 24h に 2 回 (8.0) > 30 日以上前に 10 回 (5.0)
-        let recent = frecency_score(2, NOW - 60, NOW);
-        let stale = frecency_score(10, NOW - SECS_30D - 100, NOW);
-        assert!(recent > stale);
-    }
-
-    #[test]
-    fn frecency_bonus_scaling_and_clamping() {
+    fn frecency_bonus_log_cap_and_empty_score() {
         assert_eq!(frecency_bonus(0, NOW, NOW), 0);
-        assert_eq!(frecency_bonus(0, i64::MAX, i64::MIN), 0);
-        assert_eq!(frecency_bonus(1, NOW - 10, NOW), 40);
-        assert_eq!(frecency_bonus(3, NOW - SECS_7D, NOW), 60);
-        assert_eq!(frecency_bonus(1, NOW - SECS_30D - 1, NOW), 5);
-        // 未来のタイムスタンプは経過時間 0 扱い（直近 24h 係数 4.0）
-        assert_eq!(frecency_bonus(2, NOW + 86_400, NOW), 80);
+        // 1 回起動直後: score=2.0 -> round(22 * ln(3)) = 24
+        assert_eq!(frecency_bonus(1, NOW, NOW), 24);
+        assert!(frecency_bonus(10, NOW, NOW) > frecency_bonus(1, NOW, NOW));
+        // 大量起動でも MAX_FRECENCY_QUERY_BONUS (100) を絶対に超えない
+        assert_eq!(frecency_bonus(500, NOW, NOW), MAX_FRECENCY_QUERY_BONUS);
+        assert_eq!(frecency_bonus(u64::MAX, NOW, NOW), MAX_FRECENCY_QUERY_BONUS);
 
-        // u32::MAX クランプ境界（直近 24h では launch_count * 40）
-        // 107_374_182 * 40 = 4_294_967_280 (< u32::MAX = 4_294_967_295)
-        assert_eq!(frecency_bonus(107_374_182, NOW, NOW), 4_294_967_280);
-        // 107_374_183 * 40 = 4_294_967_320 (>= u32::MAX) -> クランプ
-        assert_eq!(frecency_bonus(107_374_183, NOW, NOW), u32::MAX);
+        assert_eq!(frecency_empty_score(0, NOW, NOW), 0);
+        assert!(frecency_empty_score(200, NOW, NOW) > frecency_empty_score(60, NOW, NOW));
+        assert_eq!(frecency_empty_score(u64::MAX, NOW, NOW), u32::MAX / 2);
+        assert_eq!(frecency_empty_score(1, i64::MIN, i64::MAX), 1);
+    }
 
-        // 極端に大きい launch_count でも全減衰帯で u32::MAX にクランプされる
-        assert_eq!(frecency_bonus(u64::MAX, NOW, NOW), u32::MAX);
-        assert_eq!(frecency_bonus(u64::MAX, NOW - SECS_30D - 1, NOW), u32::MAX);
-        assert_eq!(frecency_bonus(u64::MAX, i64::MAX, i64::MIN), u32::MAX);
+    #[test]
+    fn query_affinity_bonus_exact_and_prefix_caps() {
+        assert_eq!(query_affinity_bonus(0, NOW, NOW, true), 0);
+        assert_eq!(query_affinity_bonus(0, NOW, NOW, false), 0);
+
+        let exact_1 = query_affinity_bonus(1, NOW, NOW, true);
+        let prefix_1 = query_affinity_bonus(1, NOW, NOW, false);
+        assert!(exact_1 > prefix_1 && prefix_1 > 0);
+
+        assert_eq!(query_affinity_bonus(1_000, NOW, NOW, true), 260);
+        assert_eq!(query_affinity_bonus(1_000, NOW, NOW, false), 110);
+        assert_eq!(query_affinity_bonus(u64::MAX, NOW, NOW, true), 260);
+        assert_eq!(query_affinity_bonus(u64::MAX, NOW, NOW, false), 110);
+
+        // 減衰により直近の選択が古い選択より優先される
+        let recent = query_affinity_bonus(2, NOW - 60, NOW, true);
+        let old = query_affinity_bonus(2, NOW - SECS_30D, NOW, true);
+        assert!(recent > old);
     }
 }

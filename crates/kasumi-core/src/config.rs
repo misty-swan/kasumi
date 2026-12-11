@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -5,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::model::MonitorPolicy;
 
 /// Default global hotkey used when unset or blank.
 pub const DEFAULT_HOTKEY: &str = "Alt+Space";
@@ -21,8 +23,13 @@ pub struct Config {
     pub ui_idle_timeout_secs: u64,
     pub extra_scan_dirs: Vec<PathBuf>,
     pub excluded_apps: Vec<String>,
+    pub pinned_apps: Vec<String>,
+    pub aliases: BTreeMap<String, String>,
     pub max_results: usize,
     pub autostart: bool,
+    pub reset_ime_on_show: bool,
+    pub web_fallback: bool,
+    pub monitor_policy: MonitorPolicy,
 }
 
 impl Default for Config {
@@ -32,8 +39,13 @@ impl Default for Config {
             ui_idle_timeout_secs: 300,
             extra_scan_dirs: Vec::new(),
             excluded_apps: Vec::new(),
+            pinned_apps: Vec::new(),
+            aliases: BTreeMap::new(),
             max_results: DEFAULT_MAX_RESULTS,
             autostart: false,
+            reset_ime_on_show: true,
+            web_fallback: true,
+            monitor_policy: MonitorPolicy::Cursor,
         }
     }
 }
@@ -69,6 +81,27 @@ impl Config {
 
         self.extra_scan_dirs
             .retain(|p| !p.as_os_str().is_empty());
+
+        self.pinned_apps = self
+            .pinned_apps
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        self.aliases = std::mem::take(&mut self.aliases)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let kt = k.trim();
+                let vt = v.trim();
+                if kt.is_empty() || vt.is_empty() {
+                    None
+                } else {
+                    Some((kt.to_string(), vt.to_string()))
+                }
+            })
+            .collect();
     }
 }
 
@@ -125,32 +158,155 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, CoreError> {
     }
 }
 
-/// Writes a default `config.toml` to `path` if the file does not already exist.
-pub fn save_default_config_if_missing(path: &Path) -> Result<(), CoreError> {
-    if path.exists() {
-        return Ok(());
+/// Loads `Config` leniently, falling back to [`Config::default()`] with a Japanese
+/// warning message on TOML syntax or I/O errors so the launcher never crashes.
+pub fn load_config_lenient(path: Option<&Path>) -> (Config, Option<String>) {
+    match load_config(path) {
+        Ok(cfg) => (cfg, None),
+        Err(CoreError::TomlDe(err)) => (
+            Config::default(),
+            Some(format!(
+                "設定ファイル (config.toml) の構文エラーのため既定値で起動しました: {err}"
+            )),
+        ),
+        Err(err) => (
+            Config::default(),
+            Some(format!(
+                "設定ファイルの読み込みに失敗したため既定値で起動しました: {err}"
+            )),
+        ),
     }
+}
 
+/// Renders a human-friendly, commented default `config.toml` template.
+pub fn render_default_config_template(initial_autostart: bool) -> String {
+    format!(
+        r#"# Kasumi 設定ファイル (config.toml)
+
+# グローバルホットキー (例: "Alt+Space", "Ctrl+Space")
+hotkey = "Alt+Space"
+# 非表示状態での UI アイドルタイムアウト秒数 (0 で常駐)
+ui_idle_timeout_secs = 300
+# 検索結果の最大表示件数 (1〜100)
+max_results = 10
+# Windows ログオン時に自動起動するかどうか
+autostart = {initial_autostart}
+# 表示時に IME を半角英数へリセットするかどうか
+reset_ime_on_show = true
+# 一致がない場合に Web 検索候補を表示するかどうか
+web_fallback = true
+# マルチモニター表示位置 ("cursor" | "active_window" | "primary")
+monitor_policy = "cursor"
+# 追加スキャン対象フォルダ (例: ['C:\Tools'])
+extra_scan_dirs = []
+# 除外ルール ('*' ワイルドカード・部分一致)
+excluded_apps = []
+# 空クエリ時に最上段へ固定表示するアプリ一覧
+pinned_apps = []
+
+# 短縮エイリアス (例: wt = "Windows Terminal")
+[aliases]
+"#
+    )
+}
+
+/// Writes a commented default `config.toml` if missing; returns `Ok(true)` if created.
+pub fn save_default_config_if_missing_with_autostart(
+    path: &Path,
+    initial_autostart: bool,
+) -> Result<bool, CoreError> {
+    if path.exists() {
+        return Ok(false);
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-
-    let content = toml::to_string_pretty(&Config::default())?;
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
+    let content = render_default_config_template(initial_autostart);
+    match fs::OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => {
             use std::io::Write;
             file.write_all(content.as_bytes())?;
-            Ok(())
+            Ok(true)
         }
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(CoreError::Io(err)),
     }
+}
+
+/// Writes a default `config.toml` to `path` if the file does not already exist.
+pub fn save_default_config_if_missing(path: &Path) -> Result<(), CoreError> {
+    save_default_config_if_missing_with_autostart(path, false).map(|_| ())
+}
+
+/// Checks whether `name` or `path` matches any exclusion rule (case-insensitive
+/// substring match, or `*` wildcard glob matching).
+pub fn matches_exclusion_rule(name: &str, path: Option<&Path>, rules: &[String]) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+    let name_lower = name.to_lowercase();
+    let path_norm_lower = path
+        .map(|p| p.to_string_lossy().replace('\\', "/").to_lowercase())
+        .unwrap_or_default();
+    let path_base_lower = path_norm_lower
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+
+    for raw in rules {
+        let rule = raw.trim();
+        if rule.is_empty() {
+            continue;
+        }
+        let rule_lower = rule.to_lowercase();
+        let rule_path = rule_lower.replace('\\', "/");
+        if rule_lower.contains('*') {
+            if wildcard_match(&rule_lower, &name_lower)
+                || (!path_norm_lower.is_empty() && wildcard_match(&rule_path, &path_norm_lower))
+                || (!path_base_lower.is_empty() && wildcard_match(&rule_path, &path_base_lower))
+            {
+                return true;
+            }
+        } else if name_lower.contains(&rule_lower)
+            || (!path_norm_lower.is_empty() && path_norm_lower.contains(&rule_path))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while t < txt.len() {
+        if p < pat.len() && pat[p] == txt[t] {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star_idx = Some(p);
+            match_idx = t;
+            p += 1;
+        } else if let Some(si) = star_idx {
+            p = si + 1;
+            match_idx += 1;
+            t = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
+    }
+    p == pat.len()
 }
 
 #[cfg(test)]
@@ -175,6 +331,11 @@ mod tests {
         assert_eq!(cfg.ui_idle_timeout_secs, 300);
         assert_eq!(cfg.max_results, 10);
         assert!(!cfg.autostart);
+        assert!(cfg.reset_ime_on_show);
+        assert!(cfg.web_fallback);
+        assert_eq!(cfg.monitor_policy, MonitorPolicy::Cursor);
+        assert!(cfg.pinned_apps.is_empty());
+        assert!(cfg.aliases.is_empty());
     }
 
     #[test]
@@ -207,10 +368,19 @@ mod tests {
             ui_idle_timeout_secs: 60,
             extra_scan_dirs: vec![PathBuf::from(""), PathBuf::from("/apps")],
             excluded_apps: vec![" ".to_string(), " Notepad ".to_string(), "".to_string()],
+            pinned_apps: vec![" ".to_string(), " Code ".to_string()],
+            aliases: BTreeMap::from([
+                (" wt ".to_string(), " Terminal ".to_string()),
+                ("".to_string(), "Bad".to_string()),
+            ]),
             max_results: 0,
             autostart: false,
+            ..Config::default()
         };
         cfg.sanitize();
+        assert_eq!(cfg.pinned_apps, vec!["Code".to_string()]);
+        assert_eq!(cfg.aliases.get("wt").map(String::as_str), Some("Terminal"));
+        assert_eq!(cfg.aliases.len(), 1);
         assert_eq!(cfg.hotkey, DEFAULT_HOTKEY);
         assert_eq!(cfg.max_results, DEFAULT_MAX_RESULTS);
         assert_eq!(cfg.extra_scan_dirs, vec![PathBuf::from("/apps")]);
@@ -221,5 +391,31 @@ mod tests {
         cfg.sanitize();
         assert_eq!(cfg.hotkey, "Ctrl+Space");
         assert_eq!(cfg.max_results, MAX_ALLOWED_RESULTS);
+    }
+
+    #[test]
+    fn exclusion_rules_and_lenient_loader() {
+        let rules = vec!["uninstall".to_string(), "unins*.exe".to_string()];
+        assert!(matches_exclusion_rule("App Uninstaller", None, &rules));
+        assert!(matches_exclusion_rule(
+            "Helper",
+            Some(Path::new(r"C:\Program Files\Foo\unins000.exe")),
+            &rules
+        ));
+        assert!(!matches_exclusion_rule("Visual Studio Code", None, &rules));
+
+        let dir = std::env::temp_dir().join(format!("kasumi-lenient-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let p = dir.join("config.toml");
+        assert!(save_default_config_if_missing_with_autostart(&p, true).unwrap());
+        assert!(!save_default_config_if_missing_with_autostart(&p, false).unwrap());
+        let (cfg, warn) = load_config_lenient(Some(&p));
+        assert!(warn.is_none() && cfg.autostart);
+
+        fs::write(&p, "hotkey = [invalid toml").unwrap();
+        let (fallback, warn2) = load_config_lenient(Some(&p));
+        assert_eq!(fallback, Config::default());
+        assert!(warn2.is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

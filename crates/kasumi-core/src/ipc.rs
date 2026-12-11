@@ -2,15 +2,22 @@ use serde::{de::DeserializeOwned, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::CoreError;
-use crate::model::{ExecuteOutcome, SearchItem};
+use crate::model::{ExecuteOutcome, MonitorPolicy, SearchItem};
 
 /// Maximum allowed IPC payload size (16 MiB) to guard against malformed frames.
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum UiToDaemon {
+    RegisterUi,
+    TriggerShow,
+    TriggerToggle,
     Search { seq: u64, query: String },
-    Execute { item_id: String, action_id: String },
+    Execute {
+        item_id: String,
+        action_id: String,
+        query: String,
+    },
     WindowHidden,
     ShutdownNotice,
     Ping,
@@ -22,7 +29,12 @@ pub enum DaemonToUi {
     Hide,
     SearchResults { seq: u64, items: Vec<SearchItem> },
     ExecuteResult { outcome: ExecuteOutcome },
-    ConfigUpdated { ui_idle_timeout_secs: u64 },
+    ExecuteError { message: String },
+    ConfigUpdated {
+        ui_idle_timeout_secs: u64,
+        reset_ime_on_show: bool,
+        monitor_policy: MonitorPolicy,
+    },
     Pong,
 }
 
@@ -165,5 +177,36 @@ mod tests {
 
         let eof: Option<DaemonToUi> = read_frame(&mut cursor).await.expect("eof");
         assert_eq!(eof, None);
+    }
+
+    #[test]
+    fn roundtrip_handshake_and_config_variants() {
+        for msg in [
+            UiToDaemon::RegisterUi,
+            UiToDaemon::TriggerShow,
+            UiToDaemon::TriggerToggle,
+            UiToDaemon::Execute {
+                item_id: "apps:vscode".to_string(),
+                action_id: "launch".to_string(),
+                query: "vsc".to_string(),
+            },
+        ] {
+            let f = encode_frame(&msg).unwrap();
+            assert_eq!(decode_frame::<UiToDaemon>(&f[4..]).unwrap(), msg);
+        }
+
+        for dmsg in [
+            DaemonToUi::ExecuteError {
+                message: "起動失敗".to_string(),
+            },
+            DaemonToUi::ConfigUpdated {
+                ui_idle_timeout_secs: 120,
+                reset_ime_on_show: true,
+                monitor_policy: MonitorPolicy::ActiveWindow,
+            },
+        ] {
+            let f = encode_frame(&dmsg).unwrap();
+            assert_eq!(decode_frame::<DaemonToUi>(&f[4..]).unwrap(), dmsg);
+        }
     }
 }

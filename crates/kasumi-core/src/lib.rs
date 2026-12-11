@@ -1,23 +1,34 @@
+pub mod calc;
 pub mod config;
 pub mod db;
 pub mod error;
 pub mod frecency;
 pub mod ipc;
 pub mod model;
+pub mod romaji;
 pub mod search;
 
+pub use calc::{evaluate_expression, CalcResult};
 pub use config::{
-    config_dir, config_path, data_dir, db_path, icons_dir, load_config,
-    save_default_config_if_missing, Config,
+    config_dir, config_path, data_dir, db_path, icons_dir, load_config, load_config_lenient,
+    matches_exclusion_rule, render_default_config_template, save_default_config_if_missing,
+    save_default_config_if_missing_with_autostart, Config,
 };
 pub use db::Database;
 pub use error::CoreError;
-pub use frecency::{decay_weight, frecency_bonus, frecency_score};
+pub use frecency::{
+    decay_weight, frecency_bonus, frecency_empty_score, frecency_score, query_affinity_bonus,
+    MAX_FRECENCY_QUERY_BONUS,
+};
 pub use ipc::{
     decode_frame, encode_frame, ipc_endpoint, read_frame, write_frame, DaemonToUi, UiToDaemon,
 };
 pub use model::{
-    Action, AppEntry, AppSource, ExecuteOutcome, IconRef, Provider, SearchContext, SearchItem,
-    UsageRecord, ACTION_LAUNCH, ACTION_LAUNCH_ELEVATED, ACTION_OPEN_DIR,
+    Action, AppEntry, AppSource, ExecuteOutcome, IconRef, MonitorPolicy, Provider,
+    QueryAffinityRecord, SearchContext, SearchItem, UsageRecord, ACTION_COPY_PATH,
+    ACTION_LAUNCH, ACTION_LAUNCH_ELEVATED, ACTION_OPEN_DIR,
 };
-pub use search::SearchEngine;
+pub use romaji::{builtin_japanese_synonyms, romaji_to_hiragana};
+pub use search::{
+    compute_highlight_char_mask, normalize_query_key, SearchEngine, SearchOptions,
+};

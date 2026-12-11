@@ -11,6 +11,18 @@ pub const ACTION_LAUNCH: &str = "launch";
 pub const ACTION_LAUNCH_ELEVATED: &str = "launch_elevated";
 /// Default action ID for opening the application's containing directory.
 pub const ACTION_OPEN_DIR: &str = "open_dir";
+/// Default action ID for copying the application's executable path.
+pub const ACTION_COPY_PATH: &str = "copy_path";
+
+/// Policy for selecting which monitor displays the launcher window.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorPolicy {
+    #[default]
+    Cursor,
+    ActiveWindow,
+    Primary,
+}
 
 /// Origin from which an application entry was discovered.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +66,8 @@ pub struct AppEntry {
     pub icon_hash: Option<String>,
     pub source: AppSource,
     pub updated_at: i64,
+    #[serde(default)]
+    pub shortcut_path: Option<PathBuf>,
 }
 
 /// Reference to a cached icon sent from the daemon to the UI.
@@ -115,6 +129,15 @@ pub trait Provider: Send + Sync {
     fn id(&self) -> &'static str;
     fn search(&self, query: &str, ctx: &SearchContext) -> Vec<SearchItem>;
     fn execute(&self, item_id: &str, action_id: &str) -> Result<ExecuteOutcome, CoreError>;
+
+    fn execute_with_query(
+        &self,
+        item_id: &str,
+        action_id: &str,
+        _query: &str,
+    ) -> Result<ExecuteOutcome, CoreError> {
+        self.execute(item_id, action_id)
+    }
 }
 
 /// Usage statistics for Frecency ranking.
@@ -122,5 +145,14 @@ pub trait Provider: Send + Sync {
 pub struct UsageRecord {
     pub item_id: String,
     pub launch_count: u64,
+    pub last_used_at: i64,
+}
+
+/// Per-query selection history for Query-Item Affinity learning.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryAffinityRecord {
+    pub norm_query: String,
+    pub item_id: String,
+    pub select_count: u64,
     pub last_used_at: i64,
 }

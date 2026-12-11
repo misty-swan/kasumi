@@ -1,32 +1,56 @@
 //! アプリケーション検索エンジン（`nucleo-matcher` + Frecency ランキング）。
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 
-use crate::frecency::frecency_bonus;
+use crate::config::matches_exclusion_rule;
+use crate::frecency::{frecency_bonus, frecency_empty_score, query_affinity_bonus};
 use crate::model::{
-    Action, AppEntry, AppSource, IconRef, SearchContext, SearchItem, UsageRecord, ACTION_LAUNCH,
-    ACTION_LAUNCH_ELEVATED, ACTION_OPEN_DIR,
+    Action, AppEntry, AppSource, IconRef, QueryAffinityRecord, SearchContext, SearchItem,
+    UsageRecord, ACTION_COPY_PATH, ACTION_LAUNCH, ACTION_LAUNCH_ELEVATED, ACTION_OPEN_DIR,
 };
+use crate::romaji::{builtin_japanese_synonyms, romaji_to_hiragana};
 
 /// 完全一致（大文字小文字無視）時の加算ボーナス。
 const EXACT_MATCH_BONUS: u32 = 120;
+/// 単語境界・CamelCase 頭文字（Acronym）一致時の加算ボーナス。
+const ACRONYM_MATCH_BONUS: u32 = 75;
 /// 前方一致（大文字小文字無視）時の加算ボーナス。
 const PREFIX_MATCH_BONUS: u32 = 60;
+/// エイリアス完全一致時の加算ボーナス。
+const ALIAS_EXACT_BONUS: u32 = 320;
+/// エイリアス前方一致時の加算ボーナス。
+const ALIAS_PREFIX_BONUS: u32 = 180;
 /// 表示名フィールド一致時の優先度ボーナス。
 const NAME_FIELD_BONUS: u32 = 20;
-/// 別名・英語名フィールド一致時の優先度ボーナス。
+/// 別名・英語名・内蔵シノニム一致時の優先度ボーナス。
 const ALT_NAME_FIELD_BONUS: u32 = 10;
-/// 実行ファイル名フィールド一致時の優先度ボーナス。
+/// 実行ファイル名・ステム一致時の優先度ボーナス。
 const EXEC_NAME_FIELD_BONUS: u32 = 0;
+
+/// クエリ文字列を正規化＋小文字化して親和性 DB やエイリアス照合用のキーへ変換する。
+pub fn normalize_query_key(input: &str) -> String {
+    let mut buf = String::new();
+    normalize_for_search(input, &mut buf).to_lowercase()
+}
+
+/// 検索時の拡張オプション（Query-Item Affinity・エイリアス・ピン留め・除外ルール）。
+#[derive(Default, Clone, Copy)]
+pub struct SearchOptions<'a> {
+    pub query_affinity: Option<&'a HashMap<String, Vec<QueryAffinityRecord>>>,
+    pub aliases: Option<&'a BTreeMap<String, String>>,
+    pub pinned_apps: &'a [String],
+    pub excluded_apps: &'a [String],
+}
 
 /// `nucleo-matcher` を用いたインメモリ高速アプリ検索エンジン。
 pub struct SearchEngine {
     matcher: Matcher,
     needle_buf: Vec<char>,
+    romaji_needle_buf: Vec<char>,
     haystack_buf: Vec<char>,
     needle_norm_buf: String,
     haystack_norm_buf: String,
@@ -38,12 +62,52 @@ impl Default for SearchEngine {
     }
 }
 
+struct PreparedToken {
+    norm: String,
+    romaji: Option<String>,
+}
+
+impl PreparedToken {
+    fn from_normalized(norm_str: &str) -> Self {
+        Self {
+            norm: norm_str.to_string(),
+            romaji: romaji_to_hiragana(norm_str),
+        }
+    }
+}
+
+struct PreparedQuery {
+    full: PreparedToken,
+    tokens: Vec<PreparedToken>,
+}
+
+impl PreparedQuery {
+    fn parse(trimmed: &str, norm_buf: &mut String) -> Option<Self> {
+        if trimmed.is_empty() {
+            return None;
+        }
+        let norm = normalize_for_search(trimmed, norm_buf);
+        if norm.is_empty() {
+            return None;
+        }
+        let full = PreparedToken::from_normalized(norm);
+        let parts: Vec<&str> = full.norm.split_whitespace().collect();
+        let tokens = if parts.len() >= 2 {
+            parts.into_iter().map(PreparedToken::from_normalized).collect()
+        } else {
+            Vec::new()
+        };
+        Some(Self { full, tokens })
+    }
+}
+
 impl SearchEngine {
     /// デフォルト設定で `SearchEngine` を生成する。
     pub fn new() -> Self {
         Self {
             matcher: Matcher::new(NucleoConfig::DEFAULT),
             needle_buf: Vec::with_capacity(64),
+            romaji_needle_buf: Vec::with_capacity(64),
             haystack_buf: Vec::with_capacity(128),
             needle_norm_buf: String::with_capacity(64),
             haystack_norm_buf: String::with_capacity(128),
@@ -64,32 +128,14 @@ impl SearchEngine {
         usage: Option<&UsageRecord>,
         now_unix: i64,
     ) -> Option<u32> {
-        let trimmed = query.trim();
         let bonus = usage.map_or(0, |u| {
             frecency_bonus(u.launch_count, u.last_used_at, now_unix)
         });
-
-        if trimmed.is_empty() {
+        let Some(pq) = PreparedQuery::parse(query.trim(), &mut self.needle_norm_buf) else {
             return Some(bonus);
-        }
-
-        let norm_query = normalize_for_search(trimmed, &mut self.needle_norm_buf);
-        if norm_query.is_empty() {
-            return Some(bonus);
-        }
-
-        self.needle_buf.clear();
-        let needle = Utf32Str::new(norm_query, &mut self.needle_buf);
-
-        score_app_with_needle(
-            &mut self.matcher,
-            &mut self.haystack_buf,
-            &mut self.haystack_norm_buf,
-            norm_query,
-            needle,
-            app,
-            bonus,
-        )
+        };
+        let raw = self.score_app_prepared(&pq, app)?;
+        Some(raw.saturating_add(bonus))
     }
 
     /// アプリ一覧をクエリと Frecency に基づいて検索し、`SearchItem` リストを返す。
@@ -105,47 +151,34 @@ impl SearchEngine {
         ctx: &SearchContext,
         icons_dir: &Path,
     ) -> Vec<SearchItem> {
+        self.search_apps_with_options(
+            query,
+            apps,
+            usage_map,
+            SearchOptions::default(),
+            ctx,
+            icons_dir,
+        )
+    }
+
+    /// 拡張オプション（Query-Item Affinity・エイリアス・ピン留め・除外ルール）付きで検索する。
+    pub fn search_apps_with_options(
+        &mut self,
+        query: &str,
+        apps: &[AppEntry],
+        usage_map: &HashMap<String, UsageRecord>,
+        opts: SearchOptions<'_>,
+        ctx: &SearchContext,
+        icons_dir: &Path,
+    ) -> Vec<SearchItem> {
         if ctx.max_results == 0 || apps.is_empty() {
             return Vec::new();
         }
 
-        let trimmed = query.trim();
-        let norm_query = normalize_for_search(trimmed, &mut self.needle_norm_buf);
-        let mut scored: Vec<(u32, &AppEntry)> = if norm_query.is_empty() {
-            apps.iter()
-                .map(|app| {
-                    let bonus = usage_map.get(&app.id).map_or(0, |u| {
-                        frecency_bonus(u.launch_count, u.last_used_at, ctx.now_unix)
-                    });
-                    (bonus, app)
-                })
-                .collect()
-        } else {
-            // クエリ側の正規化および Utf32Str 変換を 1 回だけ行い、全アプリで使い回す
-            self.needle_buf.clear();
-            let needle = Utf32Str::new(norm_query, &mut self.needle_buf);
-            let matcher = &mut self.matcher;
-            let haystack_buf = &mut self.haystack_buf;
-            let haystack_norm_buf = &mut self.haystack_norm_buf;
-
-            let mut results = Vec::with_capacity(apps.len().min(ctx.max_results.saturating_mul(4)));
-            for app in apps {
-                let bonus = usage_map.get(&app.id).map_or(0, |u| {
-                    frecency_bonus(u.launch_count, u.last_used_at, ctx.now_unix)
-                });
-                if let Some(score) = score_app_with_needle(
-                    matcher,
-                    haystack_buf,
-                    haystack_norm_buf,
-                    norm_query,
-                    needle,
-                    app,
-                    bonus,
-                ) {
-                    results.push((score, app));
-                }
-            }
-            results
+        let pq_opt = PreparedQuery::parse(query.trim(), &mut self.needle_norm_buf);
+        let mut scored: Vec<(u32, &AppEntry)> = match pq_opt {
+            None => self.collect_empty_query_scores(apps, usage_map, &opts, ctx.now_unix),
+            Some(pq) => self.collect_query_scores(&pq, apps, usage_map, &opts, ctx),
         };
 
         let cmp_scored = |(score_a, app_a): &(u32, &AppEntry),
@@ -168,64 +201,176 @@ impl SearchEngine {
             .map(|(score, app)| build_search_item(app, score, icons_dir))
             .collect()
     }
-}
 
-/// 事前に変換済みの `needle` と再利用バッファを使って単一アプリのスコアを計算する。
-fn score_app_with_needle(
-    matcher: &mut Matcher,
-    haystack_buf: &mut Vec<char>,
-    haystack_norm_buf: &mut String,
-    norm_query: &str,
-    needle: Utf32Str<'_>,
-    app: &AppEntry,
-    frecency_bonus: u32,
-) -> Option<u32> {
-    let mut best_match: Option<u32> = None;
+    fn collect_empty_query_scores<'a>(
+        &mut self,
+        apps: &'a [AppEntry],
+        usage_map: &HashMap<String, UsageRecord>,
+        opts: &SearchOptions<'_>,
+        now_unix: i64,
+    ) -> Vec<(u32, &'a AppEntry)> {
+        let norm_pins: Vec<String> = opts
+            .pinned_apps
+            .iter()
+            .map(|p| normalize_query_key(p))
+            .filter(|p| !p.is_empty())
+            .collect();
 
-    // 1. 表示名
-    update_best_field_score(
-        matcher,
-        haystack_buf,
-        haystack_norm_buf,
-        &app.name,
-        norm_query,
-        needle,
-        NAME_FIELD_BONUS,
-        &mut best_match,
-    );
-
-    // 2. 別名・英語名
-    for alt in &app.alt_names {
-        update_best_field_score(
-            matcher,
-            haystack_buf,
-            haystack_norm_buf,
-            alt,
-            norm_query,
-            needle,
-            ALT_NAME_FIELD_BONUS,
-            &mut best_match,
-        );
+        let mut out = Vec::with_capacity(apps.len());
+        for app in apps {
+            if is_app_excluded(app, opts.excluded_apps) {
+                continue;
+            }
+            let pin_pos = norm_pins
+                .iter()
+                .position(|pin| app_matches_target(app, pin, &mut self.haystack_norm_buf));
+            let score = if let Some(idx) = pin_pos {
+                u32::MAX - (idx as u32).min(u32::MAX / 4)
+            } else {
+                usage_map.get(&app.id).map_or(0, |u| {
+                    frecency_empty_score(u.launch_count, u.last_used_at, now_unix)
+                })
+            };
+            out.push((score, app));
+        }
+        out
     }
 
-    // 3. 実行ファイル名
-    if let Some(exec_name) = app.exec_path.as_deref().and_then(extract_exec_file_name) {
-        update_best_field_score(
-            matcher,
-            haystack_buf,
-            haystack_norm_buf,
-            exec_name,
-            norm_query,
-            needle,
-            EXEC_NAME_FIELD_BONUS,
-            &mut best_match,
-        );
+    fn collect_query_scores<'a>(
+        &mut self,
+        pq: &PreparedQuery,
+        apps: &'a [AppEntry],
+        usage_map: &HashMap<String, UsageRecord>,
+        opts: &SearchOptions<'_>,
+        ctx: &SearchContext,
+    ) -> Vec<(u32, &'a AppEntry)> {
+        let matching_aliases = build_matching_aliases(opts.aliases, &pq.full.norm);
+        let affinity_bonuses = build_affinity_bonuses(opts.query_affinity, &pq.full.norm, ctx.now_unix);
+
+        let mut results = Vec::with_capacity(apps.len().min(ctx.max_results.saturating_mul(4)));
+        for app in apps {
+            if is_app_excluded(app, opts.excluded_apps) {
+                continue;
+            }
+            let field_score = self.score_app_prepared(pq, app);
+            let alias_hit = best_alias_for_app(app, &matching_aliases, &mut self.haystack_norm_buf);
+            let base = match (field_score, alias_hit) {
+                (Some(fs), Some((bonus, floor))) => Some(fs.saturating_add(bonus).max(floor)),
+                (Some(fs), None) => Some(fs),
+                (None, Some((_, floor))) => Some(floor),
+                (None, None) => None,
+            };
+            if let Some(base_score) = base {
+                let frec = usage_map.get(&app.id).map_or(0, |u| {
+                    frecency_bonus(u.launch_count, u.last_used_at, ctx.now_unix)
+                });
+                let aff = affinity_bonuses.get(app.id.as_str()).copied().unwrap_or(0);
+                results.push((base_score.saturating_add(frec).saturating_add(aff), app));
+            }
+        }
+        results
     }
 
-    best_match.map(|score| score.saturating_add(frecency_bonus))
+    fn score_app_prepared(&mut self, pq: &PreparedQuery, app: &AppEntry) -> Option<u32> {
+        let full_score = self.score_token_on_app(&pq.full, app);
+        if pq.tokens.is_empty() {
+            return full_score;
+        }
+
+        let mut token_sum: u64 = 0;
+        let mut all_matched = true;
+        for tok in &pq.tokens {
+            match self.score_token_on_app(tok, app) {
+                Some(s) => token_sum += u64::from(s),
+                None => {
+                    all_matched = false;
+                    break;
+                }
+            }
+        }
+
+        let and_score = if all_matched {
+            let k = pq.tokens.len() as u64;
+            Some(((token_sum * 3) / (2 + k)) as u32)
+        } else {
+            None
+        };
+
+        match (full_score, and_score) {
+            (Some(f), Some(a)) => Some(f.max(a)),
+            (Some(f), None) => Some(f),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn score_token_on_app(&mut self, tok: &PreparedToken, app: &AppEntry) -> Option<u32> {
+        self.needle_buf.clear();
+        let needle = Utf32Str::new(&tok.norm, &mut self.needle_buf);
+        self.romaji_needle_buf.clear();
+        let romaji = tok
+            .romaji
+            .as_deref()
+            .map(|r| (r, Utf32Str::new(r, &mut self.romaji_needle_buf)));
+
+        let mut best: Option<u32> = None;
+        let exec_name = app.exec_path.as_deref().and_then(extract_exec_file_name);
+        let exec_stem = exec_name.and_then(extract_exec_stem);
+
+        update_best_field_score(
+            &mut self.matcher,
+            &mut self.haystack_buf,
+            &mut self.haystack_norm_buf,
+            &app.name,
+            &tok.norm,
+            needle,
+            romaji,
+            NAME_FIELD_BONUS,
+            &mut best,
+        );
+        for alt in &app.alt_names {
+            update_best_field_score(
+                &mut self.matcher,
+                &mut self.haystack_buf,
+                &mut self.haystack_norm_buf,
+                alt,
+                &tok.norm,
+                needle,
+                romaji,
+                ALT_NAME_FIELD_BONUS,
+                &mut best,
+            );
+        }
+        for syn in builtin_japanese_synonyms(&app.name, exec_stem.or(exec_name)) {
+            update_best_field_score(
+                &mut self.matcher,
+                &mut self.haystack_buf,
+                &mut self.haystack_norm_buf,
+                syn,
+                &tok.norm,
+                needle,
+                romaji,
+                ALT_NAME_FIELD_BONUS,
+                &mut best,
+            );
+        }
+        for ef in [exec_name, exec_stem].into_iter().flatten() {
+            update_best_field_score(
+                &mut self.matcher,
+                &mut self.haystack_buf,
+                &mut self.haystack_norm_buf,
+                ef,
+                &tok.norm,
+                needle,
+                romaji,
+                EXEC_NAME_FIELD_BONUS,
+                &mut best,
+            );
+        }
+        best
+    }
 }
 
-/// 単一フィールドに対して日本語正規化・ファジーマッチ・完全一致/前方一致ボーナスを計算し、`best` を更新する。
 #[allow(clippy::too_many_arguments)]
 fn update_best_field_score(
     matcher: &mut Matcher,
@@ -234,35 +379,157 @@ fn update_best_field_score(
     raw_text: &str,
     norm_query: &str,
     needle: Utf32Str<'_>,
+    romaji: Option<(&str, Utf32Str<'_>)>,
     field_bonus: u32,
     best: &mut Option<u32>,
 ) {
     let text = raw_text.trim();
-    if text.is_empty() || norm_query.is_empty() {
-        return;
-    }
-
+    if text.is_empty() || norm_query.is_empty() { return; }
     let norm_text = normalize_for_search(text, haystack_norm_buf);
-    if norm_text.is_empty() {
-        return;
-    }
-
+    if norm_text.is_empty() { return; }
     haystack_buf.clear();
     let haystack = Utf32Str::new(norm_text, haystack_buf);
     if let Some(raw_score) = matcher.fuzzy_match(haystack, needle) {
         let (is_exact, is_prefix) = eq_or_starts_with_ignore_case(norm_text, norm_query);
-        let match_bonus = if is_exact {
-            EXACT_MATCH_BONUS
-        } else if is_prefix {
-            PREFIX_MATCH_BONUS
-        } else {
-            0
-        };
-        let total = u32::from(raw_score)
-            .saturating_add(match_bonus)
-            .saturating_add(field_bonus);
+        let mb = if is_exact { EXACT_MATCH_BONUS } else if acronym_matches(text, norm_query) { ACRONYM_MATCH_BONUS } else if is_prefix { PREFIX_MATCH_BONUS } else { 0 };
+        let total = u32::from(raw_score).saturating_add(mb).saturating_add(field_bonus);
         *best = Some(best.map_or(total, |prev| prev.max(total)));
     }
+    if !norm_text.is_ascii() {
+        if let Some((rs, rn)) = romaji {
+            if let Some(raw_score) = matcher.fuzzy_match(haystack, rn) {
+                let (ex, pr) = eq_or_starts_with_ignore_case(norm_text, rs);
+                let mb = if ex { EXACT_MATCH_BONUS } else if pr { PREFIX_MATCH_BONUS } else { 0 };
+                let total = u32::from(raw_score).saturating_add(mb).saturating_add(field_bonus);
+                *best = Some(best.map_or(total, |prev| prev.max(total)));
+            }
+        }
+    }
+}
+
+
+fn build_matching_aliases(aliases: Option<&BTreeMap<String, String>>, norm_q: &str) -> Vec<(String, u32, u32)> {
+    let Some(map) = aliases else { return Vec::new() };
+    let mut out = Vec::new();
+    for (k, v) in map {
+        let (nk, nv) = (normalize_query_key(k), normalize_query_key(v));
+        if nk.is_empty() || nv.is_empty() { continue; }
+        let (ex, pr) = eq_or_starts_with_ignore_case(&nk, norm_q);
+        if ex { out.push((nv, ALIAS_EXACT_BONUS, 100 + ALIAS_EXACT_BONUS)); }
+        else if pr { out.push((nv, ALIAS_PREFIX_BONUS, 80 + ALIAS_PREFIX_BONUS)); }
+    }
+    out
+}
+
+fn best_alias_for_app(app: &AppEntry, aliases: &[(String, u32, u32)], buf: &mut String) -> Option<(u32, u32)> {
+    let mut best: Option<(u32, u32)> = None;
+    for (t, b, f) in aliases {
+        if app_matches_target(app, t, buf) {
+            best = Some(match best { Some((pb, pf)) if pb >= *b => (pb, pf), _ => (*b, *f) });
+        }
+    }
+    best
+}
+
+fn build_affinity_bonuses<'a>(qa: Option<&'a HashMap<String, Vec<QueryAffinityRecord>>>, norm_q: &str, now: i64) -> HashMap<&'a str, u32> {
+    let Some(map) = qa else { return HashMap::new() };
+    let qk: String = norm_q.to_lowercase().chars().take(32).collect();
+    if qk.is_empty() { return HashMap::new(); }
+    let mut out: HashMap<&'a str, u32> = HashMap::new();
+    for (sq, recs) in map {
+        let ex = sq == &qk;
+        if !ex && !(sq.len() > qk.len() && sq.starts_with(&qk)) { continue; }
+        for r in recs {
+            let b = query_affinity_bonus(r.select_count, r.last_used_at, now, ex);
+            if b > 0 { let e = out.entry(r.item_id.as_str()).or_insert(0); if b > *e { *e = b; } }
+        }
+    }
+    out
+}
+
+fn acronym_matches(raw_text: &str, query: &str) -> bool {
+    let mut q = query.chars().flat_map(char::to_lowercase);
+    let (Some(q0), Some(q1)) = (q.next(), q.next()) else { return false };
+    let (mut target, mut stage) = (q0, 0u8);
+    let mut it = raw_text.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(c) = it.next() {
+        let next = it.peek().copied();
+        let init = c.is_alphanumeric() && match prev {
+            None => true,
+            Some(p) if !p.is_alphanumeric() => true,
+            Some(p) if p.is_ascii_lowercase() && c.is_ascii_uppercase() => true,
+            Some(p) if p.is_ascii_uppercase() && c.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase()) => true,
+            Some(p) if p.is_ascii_digit() != c.is_ascii_digit() => true,
+            _ => false,
+        };
+        prev = Some(c);
+        if init && c.to_lowercase().any(|lc| lc == target) {
+            if stage == 0 { target = q1; stage = 1; }
+            else if let Some(nq) = q.next() { target = nq; } else { return true; }
+        }
+    }
+    false
+}
+
+pub fn compute_highlight_char_mask(title: &str, query: &str) -> Vec<bool> {
+    let tc: Vec<char> = title.chars().collect();
+    let mut mask = vec![false; tc.len()];
+    let qt = query.trim();
+    if tc.is_empty() || qt.is_empty() { return mask; }
+    let (mut nc, mut rg, mut i) = (Vec::with_capacity(tc.len()), Vec::with_capacity(tc.len()), 0);
+    while i < tc.len() {
+        let c = tc[i];
+        match c {
+            '\u{3000}' => { nc.push(' '); rg.push((i, i + 1)); }
+            '\u{FF01}'..='\u{FF5E}' => if let Some(a) = char::from_u32((c as u32) - 0xFEE0) { nc.push(a.to_ascii_lowercase()); rg.push((i, i + 1)); },
+            '\u{30A1}'..='\u{30F6}' => if let Some(h) = char::from_u32((c as u32) - 0x60) { nc.push(h); rg.push((i, i + 1)); },
+            '\u{FF66}'..='\u{FF9F}' => {
+                let (m, used) = halfwidth_kana_to_hiragana(c, tc.get(i + 1).copied());
+                let end = if used { i + 2 } else { i + 1 };
+                nc.push(m); rg.push((i, end)); i = end; continue;
+            }
+            _ => { nc.push(c.to_lowercase().next().unwrap_or(c)); rg.push((i, i + 1)); }
+        }
+        i += 1;
+    }
+    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    let hs: String = nc.iter().collect();
+    let (mut hb, mut nb, mut idxs, mut qb) = (Vec::new(), Vec::new(), Vec::new(), String::new());
+    let hay = Utf32Str::new(&hs, &mut hb);
+    let nq = normalize_for_search(qt, &mut qb).to_lowercase();
+    for tok in nq.split_whitespace() {
+        if tok.is_empty() { continue; }
+        nb.clear(); idxs.clear();
+        let hit = if matcher.fuzzy_indices(hay, Utf32Str::new(tok, &mut nb), &mut idxs).is_some() { true }
+        else if let Some(h) = romaji_to_hiragana(tok) { nb.clear(); idxs.clear(); matcher.fuzzy_indices(hay, Utf32Str::new(&h, &mut nb), &mut idxs).is_some() }
+        else { false };
+        if hit { for &ni in &idxs { if let Some(&(s, e)) = rg.get(ni as usize) { for m in &mut mask[s..e] { *m = true; } } } }
+    }
+    mask
+}
+
+fn is_app_excluded(app: &AppEntry, excluded: &[String]) -> bool {
+    !excluded.is_empty() && (matches_exclusion_rule(&app.name, app.exec_path.as_deref(), excluded)
+        || (app.shortcut_path.is_some() && matches_exclusion_rule(&app.name, app.shortcut_path.as_deref(), excluded)))
+}
+
+fn extract_exec_stem(name: &str) -> Option<&str> {
+    let dot = name.rfind('.')?;
+    (dot > 0).then(|| name[..dot].trim()).filter(|s| !s.is_empty())
+}
+
+fn app_matches_target(app: &AppEntry, target: &str, buf: &mut String) -> bool {
+    if eq_or_starts_with_ignore_case(&app.id, target).0 { return true; }
+    if eq_or_starts_with_ignore_case(normalize_for_search(&app.name, buf), target).0 { return true; }
+    if app.alt_names.iter().any(|a| eq_or_starts_with_ignore_case(normalize_for_search(a, buf), target).0) { return true; }
+    if let Some(en) = app.exec_path.as_deref().and_then(extract_exec_file_name) {
+        if eq_or_starts_with_ignore_case(en, target).0 { return true; }
+        if let Some(st) = extract_exec_stem(en) {
+            if eq_or_starts_with_ignore_case(st, target).0 { return true; }
+        }
+    }
+    false
 }
 
 /// 日本語環境向けの検索正規化を行う（ASCII のみの場合はコピーせずそのまま返す）。
@@ -505,15 +772,10 @@ fn build_search_item(app: &AppEntry, score: u32, icons_dir: &Path) -> SearchItem
         label: "起動".to_string(),
     }];
 
-    if matches!(app.source, AppSource::StartMenu | AppSource::CustomDir) {
-        actions.push(Action {
-            id: ACTION_LAUNCH_ELEVATED.to_string(),
-            label: "管理者として実行".to_string(),
-        });
-        actions.push(Action {
-            id: ACTION_OPEN_DIR.to_string(),
-            label: "インストール先を開く".to_string(),
-        });
+    if app.exec_path.is_some() {
+        actions.push(Action { id: ACTION_LAUNCH_ELEVATED.to_string(), label: "管理者として実行".to_string() });
+        actions.push(Action { id: ACTION_OPEN_DIR.to_string(), label: "インストール先を開く".to_string() });
+        actions.push(Action { id: ACTION_COPY_PATH.to_string(), label: "パスをコピー".to_string() });
     }
 
     SearchItem {
@@ -552,6 +814,7 @@ mod tests {
             icon_hash: icon_hash.map(ToString::to_string),
             source: AppSource::StartMenu,
             updated_at: NOW,
+            shortcut_path: None,
         }
     }
 
@@ -567,6 +830,7 @@ mod tests {
             icon_hash: None,
             source: AppSource::StoreApp,
             updated_at: NOW,
+            shortcut_path: None,
         }
     }
 
@@ -609,7 +873,8 @@ mod tests {
             results[0].icon,
             Some(IconRef::CachePath(PathBuf::from("/icons/abc123.png")))
         );
-        assert_eq!(results[0].actions.len(), 3);
+        assert_eq!(results[0].actions.len(), 4);
+        assert_eq!(results[0].actions[3].id, ACTION_COPY_PATH);
         assert_eq!(results[0].actions[0].id, ACTION_LAUNCH);
         assert_eq!(results[0].actions[1].id, ACTION_LAUNCH_ELEVATED);
         assert_eq!(results[0].actions[2].id, ACTION_OPEN_DIR);
@@ -919,5 +1184,41 @@ mod tests {
         // 全角スペースのみのクエリは空クエリ扱い
         let r6 = engine.search_apps("　　", &apps, &HashMap::new(), &ctx(10), Path::new("/icons"));
         assert_eq!(r6.len(), 4);
+    }
+
+    #[test]
+    fn ux_enhancements_romaji_tokens_options_and_highlights() {
+        let mut engine = SearchEngine::new();
+        let apps = vec![
+            make_store_app("calc", "電卓", &[], "Microsoft.WindowsCalculator!App"),
+            make_win32_app("notepad", "メモ帳", &[], r"C:\Windows\notepad.exe", None),
+            make_store_app("term", "ターミナル", &[], "Microsoft.WindowsTerminal!App"),
+            make_win32_app("vscode", "Visual Studio Code", &[], r"C:\VSCode\Code.exe", None),
+            make_win32_app("unins", "App Uninstaller", &[], r"C:\App\unins000.exe", None),
+        ];
+        assert_eq!(engine.search_apps("dentaku", &apps, &HashMap::new(), &ctx(5), Path::new("/i"))[0].id, "calc");
+        assert_eq!(engine.search_apps("memochou", &apps, &HashMap::new(), &ctx(5), Path::new("/i"))[0].id, "notepad");
+        assert_eq!(engine.search_apps("ta-minaru", &apps, &HashMap::new(), &ctx(5), Path::new("/i"))[0].id, "term");
+        assert_eq!(engine.search_apps("code visual", &apps, &HashMap::new(), &ctx(5), Path::new("/i"))[0].id, "vscode");
+        assert_eq!(engine.search_apps("code", &apps, &HashMap::new(), &ctx(5), Path::new("/i"))[0].id, "vscode");
+
+        let aliases = BTreeMap::from([("ed".to_string(), "メモ帳".to_string())]);
+        let mut qa = HashMap::new();
+        qa.insert("c".to_string(), vec![QueryAffinityRecord { norm_query: "c".to_string(), item_id: "vscode".to_string(), select_count: 5, last_used_at: NOW }]);
+        let pinned = vec!["ターミナル".to_string()];
+        let excluded = vec!["uninstall".to_string()];
+        let opts = SearchOptions { query_affinity: Some(&qa), aliases: Some(&aliases), pinned_apps: &pinned, excluded_apps: &excluded };
+
+        let empty_res = engine.search_apps_with_options("", &apps, &HashMap::new(), opts, &ctx(10), Path::new("/i"));
+        assert_eq!(empty_res.len(), 4);
+        assert_eq!(empty_res[0].id, "term");
+        assert_eq!(engine.search_apps_with_options("ed", &apps, &HashMap::new(), opts, &ctx(5), Path::new("/i"))[0].id, "notepad");
+        assert_eq!(engine.search_apps_with_options("c", &apps, &HashMap::new(), opts, &ctx(5), Path::new("/i"))[0].id, "vscode");
+
+        let mask = compute_highlight_char_mask("Visual Studio Code", "vsc");
+        assert_eq!(mask.len(), "Visual Studio Code".chars().count());
+        assert!(mask[0] && mask[7] && mask[14]);
+        let rmask = compute_highlight_char_mask("ターミナル", "ta-minaru");
+        assert_eq!(rmask, vec![true, true, true, true, true]);
     }
 }
