@@ -1,29 +1,30 @@
 # Kasumi 開発ドキュメント
 
-Kasumi は、低スペック PC での常駐を前提に設計する Rust 製アプリランチャーである。
-v0.1 ではアプリ検索と起動に機能を絞り、将来的に電卓やクリップボード履歴、外部プラグインを追加できる土台を整える。
+Kasumi は、低スペック PC での常駐を前提に設計した Rust 製アプリランチャーである。
+v0.1 では高速なアプリ検索・起動（ローマ字照合・クエリ別選択学習対応）を中核としつつ、常駐メモリや依存クレートを肥大化させない範囲でビルトイン電卓（四則演算・基数変換・単位換算）、URL 直接起動・Web 検索、システムコマンド（`>`）を統合し、将来のクリップボード履歴や外部プラグインを追加できる拡張基盤を備える。
 
 ## 対象 OS と開発順
 
 | 優先度 | OS | 対象バージョン | 方針 |
 | :--- | :--- | :--- | :--- |
-| **Tier 1（v0.1）** | Windows | Windows 10 (21H2 以降) / Windows 11 (x86_64) | 最初に実装と動作検証を完了する |
-| **Tier 2（v0.2 以降）** | macOS | macOS 13 以降 (Apple Silicon / Intel) | 署名・公証の手間を避けるため v0.1 では実装しない。OS 依存層の境界だけ先に切る |
+| **Tier 1（v0.1）** | Windows | Windows 10 (21H2 以降) / Windows 11 (x86_64) | 本実装および Inno Setup インストーラー・ポータブル ZIP 配布を提供 |
+| **Tier 2（v0.2 以降）** | macOS / Linux | macOS 13 以降 (Apple Silicon / Intel) ほか | 署名・公証や環境差異の検証を後回しにするため、v0.1 では OS 抽象化トレイトとスタブのみ用意する |
 
 ## ドキュメント一覧
 
 1. [01_mvp_spec_and_performance.md](./01_mvp_spec_and_performance.md)
-   - v0.1 の機能範囲、やらないこと、想定 PC スペック、性能目標と計測方法
+   - v0.1 の実装仕様（表示制御、スキャン、検索・ランキング・ビルトイン機能、キーボード操作、設定・トレイ運用）、Non-Goals、想定 PC スペック、性能目標と計測方法
 2. [02_architecture.md](./02_architecture.md)
-   - プロセス構成、Cargo ワークスペース分割、将来拡張用のデータモデル、IPC、キャッシュ設計
+   - 2 プロセス構成とハイブリッド UI ライフサイクル（プリウォーム対応）、Cargo ワークスペース構成、4 プロバイダ統合データモデル、IPC プロトコル、Frecency / Query Affinity、SQLite・アイコンキャッシュ設計
 3. [03_platform_integration.md](./03_platform_integration.md)
-   - Windows の具体実装方針（アプリ取得・アイコン・ホットキー・IME）と、macOS 移植時の想定 API
+   - `kasumi-platform` のトレイト境界、Windows 具体実装（アプリ取得・64x64 アイコン抽出・JIS 対応ホットキー・トレイ通知・Per-Monitor DPI・IME/フォーカス制御・インストーラー配布）、macOS 移植時の想定 API
 
 ## 主要技術スタック（v0.1）
 
-- **言語:** Rust (edition 2021 または 2024)
+- **言語:** Rust (edition 2021)
 - **GUI:** Iced（`tiny-skia` による CPU 描画を既定とする）
-- **検索:** `nucleo-matcher`
+- **非同期・IPC:** Tokio（Named Pipe / Unix Domain Socket）+ `postcard`
+- **検索:** `nucleo-matcher` + 内蔵ローマ字変換・日本語標準アプリ辞書
 - **データ保存:** SQLite（`rusqlite` / WAL モード）
-- **設定ファイル:** TOML（`serde` + `toml`）
+- **ファイル監視・設定:** `notify` / TOML（`serde` + `toml`）
 - **OS API（Windows）:** `windows` クレート（`windows-rs`）

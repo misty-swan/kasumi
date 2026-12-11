@@ -2,11 +2,12 @@
 
 ## 1. OS 抽象化の境界（`kasumi-platform`）
 
-OS 固有の処理はすべて `kasumi-platform` クレートに閉じ込める。`kasumi-daemon` や `kasumi-ui` からはトレイト経由でのみ呼び出す。
+OS 固有の API 呼び出しはすべて `kasumi-platform` クレートに閉じ込め、`kasumi-daemon` や `kasumi-ui` からはトレイトと共通データ型経由でのみ利用する。
 
 ```rust
 pub trait AppScanner: Send + Sync {
     fn scan_apps(&self, extra_dirs: &[PathBuf]) -> Result<Vec<AppEntry>, PlatformError>;
+    fn watch_dirs(&self, extra_dirs: &[PathBuf]) -> Vec<PathBuf>;
 }
 
 pub trait IconExtractor: Send + Sync {
@@ -15,79 +16,133 @@ pub trait IconExtractor: Send + Sync {
 
 pub trait AppLauncher: Send + Sync {
     fn launch(&self, entry: &AppEntry, elevated: bool) -> Result<(), PlatformError>;
+    fn open_install_dir(&self, entry: &AppEntry) -> Result<(), PlatformError>;
+    fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError>;
+    fn open_text_file(&self, path: &Path) -> Result<(), PlatformError>;
+    fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError>;
+    fn lock_workstation(&self) -> Result<(), PlatformError>;
+    fn sleep_system(&self) -> Result<(), PlatformError>;
 }
 
 pub trait WindowHelper: Send + Sync {
     fn turn_off_ime(&self, window_handle: RawWindowHandle);
     fn force_foreground(&self, window_handle: RawWindowHandle);
+    fn allow_set_foreground(&self, pid: u32);
+    fn configure_tool_window(&self, window_handle: RawWindowHandle);
+    fn position_on_monitor(
+        &self,
+        window_handle: RawWindowHandle,
+        logical_width: f32,
+        logical_height: f32,
+        policy: MonitorPolicy,
+    );
+    fn is_window_foreground(&self, window_handle: RawWindowHandle) -> bool;
+    fn is_pid_foreground(&self, pid: u32) -> bool;
+}
+
+pub trait HotkeyListener: Send + Sync {
+    fn listen(
+        &self,
+        hotkey: HotkeySpec,
+        on_trigger: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn HotkeyHandle>, PlatformError>;
+}
+
+pub trait AutostartManager: Send + Sync {
+    fn enable(&self, exe_path: &Path) -> Result<(), PlatformError>;
+    fn disable(&self) -> Result<(), PlatformError>;
+    fn is_enabled(&self) -> Result<bool, PlatformError>;
+}
+
+pub enum TrayAction {
+    OpenLauncher,
+    RebuildIndex,
+    OpenConfig,
+    ReloadConfig,
+    ToggleAutostart,
+    Exit,
+}
+
+pub struct TrayMenuState {
+    pub hotkey_label: String,
+    pub hotkey_conflict: bool,
+    pub autostart_enabled: bool,
+    pub is_scanning: bool,
+    pub version: String,
+}
+
+pub trait TrayHandle: Send {
+    fn stop(&self);
+    fn update_state(&self, state: TrayMenuState);
+    fn notify(&self, title: &str, body: &str, is_warning: bool);
+}
+
+pub trait TrayIcon: Send + Sync {
+    fn start(
+        &self,
+        tooltip: &str,
+        on_action: Box<dyn Fn(TrayAction) + Send + Sync>,
+    ) -> Result<Box<dyn TrayHandle>, PlatformError>;
 }
 ```
 
-- `crates/kasumi-platform/src/windows/`: v0.1 で本実装する。
-- `crates/kasumi-platform/src/macos/`: v0.1 ではコンパイルを通すためのスタブのみ置く。
+- `HotkeySpec` は `"Alt+Space"` や `"Ctrl+Shift+K"` に加え、JIS キーボードの `"Muhenkan"`（`NonConvert`）・`"Henkan"`（`Convert`）・`"Kana"` 単体および修飾キー組み合わせ、さらに `"Ctrl++"` のような末尾 `+` キーを正規化してパースする。ホットキー競合は `PlatformError::HotkeyConflict` として区別する。
+- `crates/kasumi-platform/src/windows/` に Windows 本実装を置き、`macos/` および `unix_stub/` には他 OS 上でのビルド・単体テスト・クロス検証を通すためのスタブ実装を置く。
 
----
+## 2. Windows 実装詳細（Tier 1 / v0.1）
 
-## 2. Windows 実装方針（Tier 1 / v0.1）
+Windows API の呼び出しには Microsoft 公式の `windows` クレート（`windows-rs`）を使用する。
 
-Windows API の呼び出しには Microsoft 公式の `windows` クレート（`windows-rs`）を使う。
+### 2.1 アプリ一覧の取得・名寄せ・差分監視
+1. **スタートメニューの走査（`AppSource::StartMenu`）**
+   - `%ProgramData%\Microsoft\Windows\Start Menu\Programs` と `%APPDATA%\Microsoft\Windows\Start Menu\Programs` を再帰走査する（最大深さ 16）。
+   - `.lnk` は `IShellLinkW` でリンク先パス・引数・作業ディレクトリを解決しつつ `.lnk` 自体のパスを `shortcut_path` に保持し、親サブフォルダ名を `alt_names` へ追加する。
+   - `.url` は原則除外するが、`steam://` や `epicgames://` のような専用アプリ URI スキーム（`http` / `https` / `file` / `mailto` 等の汎用スキーム以外）を指すショートカットのみ取り込む。
+2. **WinGet Links とユーザー追加ディレクトリ（`AppSource::CustomDir`）**
+   - `%LOCALAPPDATA%\Microsoft\WinGet\Links`（存在時）と `extra_scan_dirs` を走査し、`.lnk` に加えて直接配置された `.exe`（深さ 3 まで）およびファイル symlink を収集する。
+3. **Microsoft Store / パッケージアプリの列挙（`AppSource::StoreApp`）**
+   - `SHGetKnownFolderItem` で `FOLDERID_AppsFolder` を開き、`IShellItem` から表示名と `AppUserModelId`（AUMID）を取得する。
+4. **ノイズ除外と安全な名寄せ**
+   - `Uninstall` / `アンインストール` や `unins*.exe` の部分一致、`help` / `readme` / `manual` / `documentation` の単語境界トークン一致（`Helper` 等は温存）、ワイルドカード対応の `excluded_apps` で不要項目を除外する。
+   - 名寄せ（`AppDeduplicator`）では、同名でも実行ファイルパスが異なるアプリや、`cmd.exe` / `powershell.exe` / `javaw.exe` 等の汎用ホスト実行ファイルで起動引数が異なるエントリを別アプリとして保持する。
+5. **ファイル監視（`FileWatcher`）**
+   - ポーリングは行わず、`notify`（Windows では `ReadDirectoryChangesW`）で `watch_dirs`（スタートメニュー・WinGet Links・`extra_scan_dirs`）の変更イベントを検知したときだけデバウンス付きで再スキャンする。
 
-### 2.1 アプリ一覧の取得
-Windows のアプリは従来型（Win32）と Microsoft Store 型（UWP / MSIX）が混在するため、次の 2 系統で収集して名寄せする。
+### 2.2 高解像度アイコン抽出（64x64 PNG）
+- `shortcut_path`（`.lnk` 等）→ `shell:AppsFolder\<aumid>` → `exec_path` の優先順で `SHCreateItemFromParsingName` と `IShellItemImageFactory::GetImage(SIZE(64, 64), SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK)` を呼び出す。これにより `.lnk` に個別設定されたカスタムアイコンや Store アプリのタイル画像を高 DPI 環境でも鮮明な `64x64` で取得できる。
+- シェルイメージ取得に失敗した場合は `SHGetFileInfoW` + `GetIconInfo` + `GetDIBits` による Win32 アイコン抽出へフォールバックし、24bpp ビットマップのアルファ値補正やモノクロマスク合成を経て PNG 化する。
+- COM STA 初期化および `HBITMAP` / `HICON` / メモリ `HDC` はすべて専用の RAII ガードで管理し、GDI / COM リークを防止する。
 
-1. **スタートメニューの走査（`.lnk`）**
-   - 対象ディレクトリ:
-     - `%ProgramData%\Microsoft\Windows\Start Menu\Programs`
-     - `%APPDATA%\Microsoft\Windows\Start Menu\Programs`
-   - `IShellLinkW` を使ってリンク先の実行ファイルパス、引数、作業ディレクトリ、アイコン参照先を取得する。
-   - リンク先が存在しないもの、名前に `Uninstall` / `アンインストール` / `Help` / `Readme` を含むもの、拡張子が `.url` や `.chm` のものは既定で除外する。
+### 2.3 グローバルホットキーとシステムトレイ
+- **ホットキー待機:** 非表示のメッセージ専用ウィンドウ（`HWND_MESSAGE`）で `RegisterHotKey` と `GetMessageW` ループを回し、待機時 CPU 0.0% を維持する。低レベルキーボードフック（`WH_KEYBOARD_LL`）は使わない。JIS キーの `VK_NONCONVERT`（無変換）・`VK_CONVERT`（変換）・`VK_KANA` にも対応する。
+- **競合検知と通知:** 他アプリが同じキーを占有している場合は `PlatformError::HotkeyConflict` を返し、デーモンは終了せず常駐を継続する。システムトレイ（`Shell_NotifyIconW`）の `NIF_INFO` 通知で競合を知らせ、メニューとツールチップにも競合警告を表示する。
+- **動的トレイメニュー:** `TrayHandle::update_state` により、現在のホットキー表記、スキャン実行中ステータス、自動起動のチェック状態、バージョン番号をコンテキストメニューへ動的に反映する。
 
-2. **Microsoft Store アプリの列挙**
-   - `SHGetKnownFolderItem` で `FOLDERID_AppsFolder` を開き、配下の `IShellItem` を列挙して表示名と `AppUserModelId`（AUMID）を取得する。
-   - スタートメニュー側で既に拾った同一アプリとは、表示名・実行パス・AUMID を照合して重複をまとめる。
+### 2.4 ウィンドウ配置・DWM 外観・フォーカス・IME 制御
+- **ツールウィンドウ化と Win11 角丸:** 拡張スタイルに `WS_EX_TOOLWINDOW` を付与（`WS_EX_APPWINDOW` を除去）してタスクバーから隠し、`DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)` を適用して Windows 11 ネイティブの角丸とシステムシャドウを有効にする。
+- **Per-Monitor DPI 追従配置:** `MonitorPolicy` に従い `MonitorFromPoint`（カーソル位置）または `MonitorFromWindow`（アクティブウィンドウ）で対象モニターを特定し、`GetMonitorInfoW` の作業領域（`rcWork`）と `GetDpiForMonitor(MDT_EFFECTIVE_DPI)` の実効スケールから物理座標を算出して、横中央・上から 24% の位置へ `SetWindowPos` で配置する。
+- **安全なフォアグラウンド移行:** デーモン側の `AllowSetForegroundWindow` に加え、応答なしアプリに巻き込まれてデッドロックする恐れがある `AttachThreadInput` は使わず、直接の `SetForegroundWindow` が拒否された場合のみ未割当仮想キー（`0xFF`）の `KEYEVENTF_KEYUP` を `SendInput` で 1 回送ってフォアグラウンドロックを解除する。また `is_window_foreground` / `is_pid_foreground` で OS 上の実フォーカス状態を判定し、ホットキー押下時の確実なトグル動作と 400ms 猶予後のフォーカス喪失クローズを支える。
+- **IME 自動オフ:** ウィンドウのフォーカス確立後に `ImmGetContext` → `ImmSetOpenStatus(himc, FALSE)` → `ImmReleaseContext` を呼び、日本語入力がオンだった環境でも即座に半角英数で検索を開始できるようにする。
 
-3. **差分更新（ファイル監視）**
-   - ポーリングは行わない。`ReadDirectoryChangesW`（または `notify` クレート）でスタートメニューの変更を監視し、変更があったときだけバックグラウンドで再スキャンする。
+### 2.5 アプリ起動・エディタ起動・クリップボード・電源操作
+- **アプリ / URL 起動:** Win32 アプリ・`.lnk`・専用スキーム `.url`・Web URL は `ShellExecuteExW`（作業ディレクトリと引数を継承、管理者実行時は verb `"runas"`）で起動する。Store アプリは `IApplicationActivationManager::ActivateApplication` に AUMID を渡し、失敗時は `shell:AppsFolder\<aumid>` 経由へフォールバックする。
+- **テキスト設定ファイル起動:** `open_text_file` で `config.toml` を開く際、`.toml` に既定エディタが関連付けられていない環境で `ShellExecuteExW("open")` が失敗した場合は、自動的に `notepad.exe "<path>"` で開く。
+- **Win32 Unicode クリップボード:** `set_clipboard_text` は外部クレートを追加せず、`OpenClipboard` / `EmptyClipboard` / `GlobalAlloc(GMEM_MOVEABLE)` / `SetClipboardData(CF_UNICODETEXT)` で UTF-16 テキストを直接コピーする。
+- **画面ロックとスリープ:** 画面ロックは `LockWorkStation`、システムスリープは `SetSuspendState(false, false, false)` を呼び出す。
 
-### 2.2 アイコン抽出
-- **Win32 アプリ / `.lnk`:** `SHGetFileInfoW` または `ExtractIconExW` で `HICON` を取得し、`GetDIBits` で RGBA ビットマップを取り出して PNG に変換する。
-- **Store アプリ:** `IShellItemImageFactory::GetImage` で `HBITMAP` を取得し、同様に PNG 化する。
-- **注意点:** COM 呼び出しは専用のスレッド（`CoInitializeEx` 済み）で実行し、スキャン処理がホットキー待機や UI を止めないようにする。`HICON` や `HBITMAP` などの GDI ハンドルは取得後に必ず解放し、リークを防ぐ。
-
-### 2.3 グローバルホットキー
-- デーモン内に非表示のメッセージ専用ウィンドウ（`HWND_MESSAGE`）を作成し、`RegisterHotKey` でホットキーを登録する。
-- `GetMessageW` ループで待機するため、アイドル時の CPU 使用率は 0% になる。
-- 低レベルキーボードフック（`WH_KEYBOARD_LL`）は入力遅延やセキュリティソフトの誤検知につながるため採用しない。
-
-### 2.4 ウィンドウ制御と IME 制御
-- **タスクバー非表示:** ウィンドウ拡張スタイルに `WS_EX_TOOLWINDOW` を付与する。
-- **フォーカス取得:** Windows はバックグラウンドプロセスからの `SetForegroundWindow` を制限している。ホットキー受信直後はフォアグラウンド遷移が許可されやすいため、デーモンが `AllowSetForegroundWindow` で UI プロセスへ権限を渡してから `Show` を送る。
-- **自動非表示:** UI 側でフォーカス喪失（`WM_ACTIVATE` の `WA_INACTIVE`）を検知したらウィンドウを隠す。
-- **IME 自動オフ:** ウィンドウがアクティブになったタイミングで `ImmGetContext` → `ImmSetOpenStatus(himc, FALSE)` → `ImmReleaseContext` を呼び、直接入力へ戻す。
-
-### 2.5 アプリ起動
-- **Win32 アプリ:** `ShellExecuteExW` を使い、リンクに設定された作業ディレクトリと引数を引き継いで起動する。「管理者として実行」のときは verb に `"runas"` を指定する。
-- **Store アプリ:** `IApplicationActivationManager::ActivateApplication` に AUMID を渡して起動する。
-
-### 2.6 自動起動と配布（v0.1）
-- **自動起動:** レジストリ `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` に `kasumi.exe --daemon` を登録する（管理者権限不要）。
-- **配布形態:** v0.1 は単一のポータブル実行ファイル（ZIP 配布）を基本とする。インストーラー（MSI）や winget 登録は動作が安定してから検討する。
-
----
+### 2.6 自動起動と配布パッケージ
+- **自動起動:** レジストリ `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` の `Kasumi` 値に `"<kasumi.exe>" --daemon` を登録・削除する（管理者権限不要）。
+- **配布形態:**
+  - **Inno Setup インストーラー（`packaging/windows/kasumi.iss`）:** `PrivilegesRequired=lowest` により UAC 昇格不要で `%LOCALAPPDATA%\Programs\Kasumi` へ導入する（日英 UI、スタートメニュー登録、ログイン時自動起動タスク、更新・アンインストール時の実行中プロセス自動終了に対応）。
+  - **ポータブル ZIP（`kasumi-windows-x86_64.zip`）:** 単一の `kasumi.exe` を任意のフォルダへ展開してそのまま利用できる。
 
 ## 3. macOS 実装メモ（Tier 2 / v0.2 以降）
 
-macOS 版は v0.1 では実装しないが、Windows 実装時に抽象化が偏らないよう想定 API をここに控えておく。
+macOS 版は v0.1 では本実装しないが、抽象化トレイトが Windows 専用に偏らないよう想定 API を整理しておく。
 
-### 後回しにする理由
-- 配布時に Developer ID 証明書によるコード署名と Apple の公証（Notarization）が必要になる。
-- 署名なしで配布すると Gatekeeper の警告が出て検証・利用のハードルが上がる。
-
-### 将来実装時の想定アプローチ
+- **後回しにする理由:** 配布時に Developer ID 証明書によるコード署名と Apple 公証（Notarization）が必要であり、未署名バイナリでは Gatekeeper 警告により利用ハードルが高くなるため。
 - **アプリ一覧取得:** `/Applications`、`/System/Applications`、`~/Applications` 配下の `.app` バンドルを走査し、`Info.plist` から `CFBundleDisplayName`、`CFBundleName`、`CFBundleIdentifier` を読む。
-- **アイコン抽出:** `NSWorkspace` の `iconForFile:` から画像データを取得し、Windows 版と同じく `64x64` PNG に変換してキャッシュする。
-- **グローバルホットキー:** アクセシビリティ権限が不要な Carbon の `RegisterEventHotKey` を第一候補とする。
-- **ウィンドウ表示:** `NSPanel` を使い、`nonactivatingPanel` と `canJoinAllSpaces` を設定して、フルスクリーン中のアプリから Space を切り替えずに重ねて表示できるようにする。
-- **IME 自動オフ:** Text Input Source Services（`TISCopyCurrentASCIICapableKeyboardInputSource` / `TISSelectInputSource`）で ASCII 入力ソースへ切り替える。
-- **アプリ起動:** `NSWorkspace` の `openApplicationAtURL:configuration:completionHandler:` を使う。
-- **IPC:** Named Pipe の代わりに Unix Domain Socket（`$TMPDIR/kasumi.sock`）を使う。
+- **アイコン抽出:** `NSWorkspace` の `iconForFile:` から画像を取得し、`64x64` PNG に変換してキャッシュする。
+- **グローバルホットキー:** アクセシビリティ権限が不要な Carbon `RegisterEventHotKey` を第一候補とする。
+- **ウィンドウ・IME 制御:** `NSPanel`（`nonactivatingPanel` + `canJoinAllSpaces`）でフルスクリーン Space 上にも重ねて表示し、Text Input Source Services（`TISSelectInputSource`）で ASCII 入力へ切り替える。
+- **アプリ起動・IPC:** `NSWorkspace` の `openApplicationAtURL:configuration:completionHandler:` で起動し、IPC には Unix Domain Socket（`<temp_dir>/kasumi-<username>.sock`）を使う。
