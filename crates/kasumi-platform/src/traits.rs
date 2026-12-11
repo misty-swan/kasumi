@@ -33,8 +33,21 @@ impl HotkeySpec {
         let mut win = false;
         let mut key: Option<String> = None;
 
-        for raw_part in trimmed.split('+') {
-            let part = raw_part.trim();
+        let tokens: Vec<&str> = if trimmed == "+" {
+            vec!["+"]
+        } else {
+            let mut raw_parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+            if raw_parts.len() >= 3
+                && raw_parts[raw_parts.len() - 1].is_empty()
+                && raw_parts[raw_parts.len() - 2].is_empty()
+            {
+                raw_parts.truncate(raw_parts.len() - 2);
+                raw_parts.push("+");
+            }
+            raw_parts
+        };
+
+        for part in tokens {
             if part.is_empty() {
                 return Err(PlatformError::InvalidHotkey(format!(
                     "empty token in hotkey specification: '{spec}'"
@@ -71,6 +84,26 @@ impl HotkeySpec {
             key,
         })
     }
+
+    /// Formats the specification into a canonical, human-readable label
+    /// such as `"Alt+Space"`, `"Alt+Muhenkan"`, or `"Ctrl+Shift+K"`.
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.win {
+            parts.push("Win");
+        }
+        parts.push(self.key.as_str());
+        parts.join("+")
+    }
 }
 
 fn normalize_key_name(raw: &str) -> String {
@@ -91,6 +124,20 @@ fn normalize_key_name(raw: &str) -> String {
         "down" => "Down".to_string(),
         "left" => "Left".to_string(),
         "right" => "Right".to_string(),
+        "muhenkan" | "nonconvert" => "Muhenkan".to_string(),
+        "henkan" | "convert" => "Henkan".to_string(),
+        "kana" => "Kana".to_string(),
+        "plus" | "+" | "=" => "=".to_string(),
+        "minus" | "-" => "-".to_string(),
+        "comma" | "," => ",".to_string(),
+        "period" | "." => ".".to_string(),
+        "slash" | "/" => "/".to_string(),
+        "backslash" | "\\" => "\\".to_string(),
+        "semicolon" | ";" => ";".to_string(),
+        "quote" | "'" => "'".to_string(),
+        "backquote" | "grave" | "`" => "`".to_string(),
+        "pause" => "Pause".to_string(),
+        "printscreen" | "prtsc" | "snapshot" => "PrintScreen".to_string(),
         _ if lower.len() == 1 => lower.to_ascii_uppercase(),
         _ if lower.starts_with('f')
             && lower.len() >= 2
@@ -117,6 +164,36 @@ pub trait IconExtractor: Send + Sync {
 pub trait AppLauncher: Send + Sync {
     fn launch(&self, entry: &AppEntry, elevated: bool) -> Result<(), PlatformError>;
     fn open_install_dir(&self, entry: &AppEntry) -> Result<(), PlatformError>;
+
+    fn open_url_or_path(&self, _target: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "open_url_or_path is not supported on this platform".to_string(),
+        ))
+    }
+
+    fn open_text_file(&self, _path: &Path) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "open_text_file is not supported on this platform".to_string(),
+        ))
+    }
+
+    fn set_clipboard_text(&self, _text: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "set_clipboard_text is not supported on this platform".to_string(),
+        ))
+    }
+
+    fn lock_workstation(&self, ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "lock_workstation is not supported on this platform".to_string(),
+        ))
+    }
+
+    fn sleep_system(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "sleep_system is not supported on this platform".to_string(),
+        ))
+    }
 }
 
 /// Performs OS-specific window and IME control.
@@ -125,6 +202,23 @@ pub trait WindowHelper: Send + Sync {
     fn force_foreground(&self, window_handle: RawWindowHandle);
     fn allow_set_foreground(&self, pid: u32);
     fn configure_tool_window(&self, window_handle: RawWindowHandle);
+
+    fn position_on_monitor(
+        &self,
+        _window_handle: RawWindowHandle,
+        _logical_width: f32,
+        _logical_height: f32,
+        _policy: kasumi_core::MonitorPolicy,
+    ) {
+    }
+
+    fn is_window_foreground(&self, _window_handle: RawWindowHandle) -> bool {
+        true
+    }
+
+    fn is_pid_foreground(&self, _pid: u32) -> bool {
+        true
+    }
 }
 
 /// Handle returned by [`HotkeyListener::listen`] to stop listening and unregister the hotkey.
@@ -153,15 +247,33 @@ pub trait AutostartManager: Send + Sync {
 pub enum TrayAction {
     /// Open or toggle the launcher window.
     OpenLauncher,
+    /// Trigger an immediate application index rebuild.
+    RebuildIndex,
     /// Open the configuration file (`config.toml`) in the default editor.
     OpenConfig,
+    /// Reload configuration from `config.toml`.
+    ReloadConfig,
+    /// Toggle OS login autostart registration.
+    ToggleAutostart,
     /// Exit the Kasumi daemon cleanly.
     Exit,
+}
+
+/// Dynamic state reflected in the system tray tooltip and context menu.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayMenuState {
+    pub hotkey_label: String,
+    pub hotkey_conflict: bool,
+    pub autostart_enabled: bool,
+    pub is_scanning: bool,
+    pub version: String,
 }
 
 /// Handle returned by [`TrayIcon::start`] to remove the tray icon and stop its event loop.
 pub trait TrayHandle: Send {
     fn stop(&self);
+    fn update_state(&self, _state: TrayMenuState) {}
+    fn notify(&self, _title: &str, _body: &str, _is_warning: bool) {}
 }
 
 /// Manages a persistent system tray (notification area) icon and context menu.
@@ -220,33 +332,50 @@ impl FileWatcher {
 }
 
 const DEFAULT_EXCLUDED_EXTENSIONS: &[&str] = &["url", "chm"];
-const DEFAULT_EXCLUDED_KEYWORDS: &[&str] = &["uninstall", "アンインストール", "help", "readme"];
+const DEFAULT_EXCLUDED_SUBSTRINGS: &[&str] = &["uninstall", "アンインストール"];
+const DEFAULT_EXCLUDED_WORD_TOKENS: &[&str] = &["help", "readme", "manual", "documentation"];
 
 /// Returns `true` if a discovered shortcut or application entry should be excluded
 /// based on default filtering rules and user-configured exclusions.
 pub fn should_exclude_entry(name: &str, path: Option<&Path>, user_excluded: &[String]) -> bool {
-    if let Some(ext) = path
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-    {
-        let ext_lower = ext.to_ascii_lowercase();
-        if DEFAULT_EXCLUDED_EXTENSIONS.contains(&ext_lower.as_str()) {
-            return true;
+    if let Some(p) = path {
+        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            let ext_lower = ext.to_ascii_lowercase();
+            if DEFAULT_EXCLUDED_EXTENSIONS.contains(&ext_lower.as_str()) {
+                return true;
+            }
+        }
+
+        let path_str = p.to_string_lossy();
+        if let Some(fname) = path_str
+            .rsplit(|c| c == '/' || c == '\\')
+            .find(|seg| !seg.is_empty())
+        {
+            let fname_lower = fname.to_ascii_lowercase();
+            if fname_lower.ends_with(".exe")
+                && (fname_lower.starts_with("unins") || fname_lower.starts_with("uninstall"))
+            {
+                return true;
+            }
         }
     }
 
     let name_lower = name.trim().to_lowercase();
-    for keyword in DEFAULT_EXCLUDED_KEYWORDS {
+    for keyword in DEFAULT_EXCLUDED_SUBSTRINGS {
         if name_lower.contains(keyword) {
             return true;
         }
     }
 
-    for excluded in user_excluded {
-        let excluded_trimmed = excluded.trim();
-        if !excluded_trimmed.is_empty() && name_lower == excluded_trimmed.to_lowercase() {
-            return true;
-        }
+    if name_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| DEFAULT_EXCLUDED_WORD_TOKENS.contains(&tok))
+    {
+        return true;
+    }
+
+    if kasumi_core::matches_exclusion_rule(name, path, user_excluded) {
+        return true;
     }
 
     false
@@ -338,5 +467,54 @@ mod tests {
         assert!(should_exclude_entry("onedrive", None, &excluded));
         assert!(should_exclude_entry("Edge", None, &excluded));
         assert!(!should_exclude_entry("Firefox", None, &excluded));
+    }
+
+    #[test]
+    fn parse_jis_and_symbol_hotkeys_and_display_label() {
+        let plus = HotkeySpec::parse("Ctrl++").expect("should parse Ctrl++");
+        assert!(plus.ctrl);
+        assert_eq!(plus.key, "=");
+        assert_eq!(plus.display_label(), "Ctrl+=");
+
+        let alt_plus = HotkeySpec::parse("Alt + +").expect("should parse Alt + +");
+        assert!(alt_plus.alt);
+        assert_eq!(alt_plus.key, "=");
+
+        let muhenkan = HotkeySpec::parse("alt+nonconvert").expect("should parse nonconvert");
+        assert_eq!(muhenkan.key, "Muhenkan");
+        assert_eq!(muhenkan.display_label(), "Alt+Muhenkan");
+
+        let henkan = HotkeySpec::parse("Ctrl+Shift+henkan").expect("should parse henkan");
+        assert_eq!(henkan.display_label(), "Ctrl+Shift+Henkan");
+
+        assert_eq!(HotkeySpec::parse("Alt+kana").unwrap().key, "Kana");
+        assert_eq!(HotkeySpec::parse("Ctrl+minus").unwrap().key, "-");
+        assert_eq!(HotkeySpec::parse("Ctrl+comma").unwrap().key, ",");
+        assert_eq!(HotkeySpec::parse("Ctrl+period").unwrap().key, ".");
+        assert_eq!(HotkeySpec::parse("Ctrl+slash").unwrap().key, "/");
+        assert_eq!(HotkeySpec::parse("Ctrl+backslash").unwrap().key, "\\");
+        assert_eq!(HotkeySpec::parse("Ctrl+semicolon").unwrap().key, ";");
+        assert_eq!(HotkeySpec::parse("Ctrl+quote").unwrap().key, "'");
+        assert_eq!(HotkeySpec::parse("Ctrl+grave").unwrap().key, "`");
+        assert_eq!(HotkeySpec::parse("Ctrl+pause").unwrap().key, "Pause");
+        assert_eq!(HotkeySpec::parse("Alt+prtsc").unwrap().key, "PrintScreen");
+    }
+
+    #[test]
+    fn exclude_word_boundaries_and_uninstaller_exe() {
+        assert!(!should_exclude_entry("AI Helper", None, &[]));
+        assert!(!should_exclude_entry("Git Credential Helper", None, &[]));
+        assert!(should_exclude_entry("User Manual", None, &[]));
+        assert!(should_exclude_entry("API Documentation", None, &[]));
+        assert!(should_exclude_entry(
+            "Some App",
+            Some(Path::new(r"C:\Program Files\SomeApp\unins000.exe")),
+            &[]
+        ));
+        assert!(should_exclude_entry(
+            "Some App",
+            Some(Path::new(r"C:\Program Files\SomeApp\uninstall_helper.exe")),
+            &[]
+        ));
     }
 }

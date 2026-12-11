@@ -102,7 +102,11 @@ impl AppScanner for WindowsAppScanner {
         let mut dirs = Vec::new();
         let mut seen = HashSet::new();
 
-        for dir in start_menu_dirs().into_iter().chain(extra_dirs.iter().cloned()) {
+        for dir in start_menu_dirs()
+            .into_iter()
+            .chain(winget_links_dir())
+            .chain(extra_dirs.iter().cloned())
+        {
             let key = normalize_path_key(&dir);
             if seen.insert(key) {
                 dirs.push(dir);
@@ -118,17 +122,21 @@ impl AppScanner for WindowsAppScanner {
 
         let mut dedup = AppDeduplicator::default();
 
-        // 1. Scan Start Menu directories recursively for .lnk shortcuts.
+        // 1. Scan Start Menu directories recursively for .lnk and app-scheme .url shortcuts.
         for dir in start_menu_dirs() {
             if dir.is_dir() {
-                scan_lnk_dir_recursive(&dir, AppSource::StartMenu, now_unix, 0, &mut dedup);
+                scan_lnk_dir_recursive(&dir, &dir, AppSource::StartMenu, now_unix, 0, &mut dedup);
             }
         }
 
-        // 2. Scan user-specified extra directories recursively for .lnk shortcuts.
-        for dir in extra_dirs {
-            if dir.is_dir() {
-                scan_lnk_dir_recursive(dir, AppSource::CustomDir, now_unix, 0, &mut dedup);
+        // 2. Scan WinGet Links (if present) and user-specified extra directories.
+        let mut seen_custom = HashSet::new();
+        for dir in winget_links_dir()
+            .into_iter()
+            .chain(extra_dirs.iter().cloned())
+        {
+            if dir.is_dir() && seen_custom.insert(normalize_path_key(&dir)) {
+                scan_lnk_dir_recursive(&dir, &dir, AppSource::CustomDir, now_unix, 0, &mut dedup);
             }
         }
 
@@ -139,6 +147,18 @@ impl AppScanner for WindowsAppScanner {
 
         Ok(dedup.into_entries())
     }
+}
+
+/// Returns `%LOCALAPPDATA%\Microsoft\WinGet\Links` if it exists on disk.
+fn winget_links_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| {
+            PathBuf::from(base)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+        })
+        .filter(|p| p.is_dir())
 }
 
 /// Returns standard Windows Start Menu `Programs` directories.
@@ -165,8 +185,9 @@ fn start_menu_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Recursively traverses `dir` and resolves `.lnk` shortcuts via `IShellLinkW`.
+/// Recursively traverses `dir` and resolves `.lnk`, app-scheme `.url`, and (for `CustomDir`) `.exe` files.
 fn scan_lnk_dir_recursive(
+    root_dir: &Path,
     dir: &Path,
     source: AppSource,
     now_unix: i64,
@@ -204,27 +225,23 @@ fn scan_lnk_dir_recursive(
             }
         };
 
-        // Avoid infinite recursion via directory junctions / symlinks.
-        if file_type.is_symlink() {
+        let is_file = if file_type.is_symlink() {
+            source == AppSource::CustomDir
+                && std::fs::metadata(&path).is_ok_and(|meta| meta.is_file())
+        } else if file_type.is_dir() {
+            scan_lnk_dir_recursive(root_dir, &path, source, now_unix, depth + 1, dedup);
+            continue;
+        } else {
+            file_type.is_file()
+        };
+
+        if !is_file {
             continue;
         }
 
-        if file_type.is_dir() {
-            scan_lnk_dir_recursive(&path, source, now_unix, depth + 1, dedup);
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
-        }
-
-        if !file_type.is_file() {
-            continue;
-        }
-
-        let is_lnk = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-        if !is_lnk {
-            continue;
-        }
+        };
 
         let Some(shortcut_stem) = path
             .file_stem()
@@ -236,59 +253,228 @@ fn scan_lnk_dir_recursive(
             continue;
         };
 
-        if should_exclude_entry(&shortcut_stem, Some(&path), &[]) {
-            continue;
+        if ext.eq_ignore_ascii_case("lnk") {
+            handle_lnk_entry(root_dir, dir, &path, &shortcut_stem, source, now_unix, dedup);
+        } else if ext.eq_ignore_ascii_case("url") && source == AppSource::StartMenu {
+            handle_url_entry(root_dir, dir, &path, &shortcut_stem, source, now_unix, dedup);
+        } else if ext.eq_ignore_ascii_case("exe")
+            && source == AppSource::CustomDir
+            && depth <= 3
+        {
+            handle_exe_entry(&path, &shortcut_stem, source, now_unix, dedup);
         }
+    }
+}
 
-        match resolve_shortcut(&path) {
-            Ok(Some(resolved)) => {
-                if !resolved.target_path.is_file() {
-                    continue;
-                }
-                if should_exclude_entry(&shortcut_stem, Some(&resolved.target_path), &[]) {
-                    continue;
-                }
+fn handle_lnk_entry(
+    root_dir: &Path,
+    dir: &Path,
+    path: &Path,
+    shortcut_stem: &str,
+    source: AppSource,
+    now_unix: i64,
+    dedup: &mut AppDeduplicator,
+) {
+    if should_exclude_entry(shortcut_stem, Some(path), &[]) {
+        return;
+    }
 
-                let name = shortcut_stem.clone();
-                let mut alt_names = Vec::new();
-                if let Some(exe_stem) = resolved
-                    .target_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    push_alt_name(&name, &mut alt_names, exe_stem);
-                }
-                // Also record the shortcut filename (with .lnk stripped) when distinct, and
-                // keep the full shortcut filename stem searchable after deduplication merges.
-                push_alt_name(&name, &mut alt_names, &shortcut_stem);
-
-                let id = make_entry_id(
-                    Some(&resolved.target_path),
-                    resolved.arguments.as_deref(),
-                    None,
-                    &name,
-                );
-                dedup.insert_or_merge(AppEntry {
-                    id,
-                    name,
-                    alt_names,
-                    exec_path: Some(resolved.target_path),
-                    launch_args: resolved.arguments,
-                    working_dir: resolved.working_dir,
-                    aumid: None,
-                    icon_hash: None,
-                    source,
-                    updated_at: now_unix,
-                });
+    match resolve_shortcut(path) {
+        Ok(Some(resolved)) => {
+            if !resolved.target_path.is_file()
+                || should_exclude_entry(shortcut_stem, Some(&resolved.target_path), &[])
+            {
+                return;
             }
-            Ok(None) => {}
-            Err(err) => {
-                tracing::debug!(path = %path.display(), "failed to resolve shortcut: {err}");
+
+            let name = shortcut_stem.to_string();
+            let mut alt_names = Vec::new();
+            if let Some(exe_stem) = resolved
+                .target_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_alt_name(&name, &mut alt_names, exe_stem);
+            }
+            push_alt_name(&name, &mut alt_names, shortcut_stem);
+            if source == AppSource::StartMenu {
+                collect_subfolder_alt_names(root_dir, dir, &name, &mut alt_names);
+            }
+
+            let id = make_entry_id(
+                Some(&resolved.target_path),
+                resolved.arguments.as_deref(),
+                None,
+                &name,
+            );
+            dedup.insert_or_merge(AppEntry {
+                id,
+                name,
+                alt_names,
+                exec_path: Some(resolved.target_path),
+                launch_args: resolved.arguments,
+                working_dir: resolved.working_dir,
+                aumid: None,
+                icon_hash: None,
+                source,
+                updated_at: now_unix,
+                shortcut_path: Some(path.to_path_buf()),
+            });
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(path = %path.display(), "failed to resolve shortcut: {err}");
+        }
+    }
+}
+
+fn handle_url_entry(
+    root_dir: &Path,
+    dir: &Path,
+    path: &Path,
+    shortcut_stem: &str,
+    source: AppSource,
+    now_unix: i64,
+    dedup: &mut AppDeduplicator,
+) {
+    if should_exclude_entry(shortcut_stem, None, &[]) {
+        return;
+    }
+    let Some((url_str, icon_file)) = parse_app_url_shortcut(path) else {
+        return;
+    };
+    let name = shortcut_stem.to_string();
+    let mut alt_names = Vec::new();
+    collect_subfolder_alt_names(root_dir, dir, &name, &mut alt_names);
+    let exec_path = PathBuf::from(&url_str);
+    let shortcut_path = icon_file
+        .filter(|p| p.is_file())
+        .or_else(|| Some(path.to_path_buf()));
+    let id = make_entry_id(Some(&exec_path), None, None, &name);
+    dedup.insert_or_merge(AppEntry {
+        id,
+        name,
+        alt_names,
+        exec_path: Some(exec_path),
+        launch_args: None,
+        working_dir: None,
+        aumid: None,
+        icon_hash: None,
+        source,
+        updated_at: now_unix,
+        shortcut_path,
+    });
+}
+
+fn handle_exe_entry(
+    path: &Path,
+    shortcut_stem: &str,
+    source: AppSource,
+    now_unix: i64,
+    dedup: &mut AppDeduplicator,
+) {
+    if should_exclude_entry(shortcut_stem, Some(path), &[]) {
+        return;
+    }
+    let name = shortcut_stem.to_string();
+    let working_dir = path.parent().map(Path::to_path_buf);
+    let id = make_entry_id(Some(path), None, None, &name);
+    dedup.insert_or_merge(AppEntry {
+        id,
+        name,
+        alt_names: Vec::new(),
+        exec_path: Some(path.to_path_buf()),
+        launch_args: None,
+        working_dir,
+        aumid: None,
+        icon_hash: None,
+        source,
+        updated_at: now_unix,
+        shortcut_path: None,
+    });
+}
+
+fn collect_subfolder_alt_names(
+    root_dir: &Path,
+    current_dir: &Path,
+    primary_name: &str,
+    alt_names: &mut Vec<String>,
+) {
+    if let Ok(rel) = current_dir.strip_prefix(root_dir) {
+        for comp in rel.components() {
+            if let Some(folder_name) = comp.as_os_str().to_str() {
+                push_alt_name(primary_name, alt_names, folder_name);
             }
         }
     }
+}
+
+fn parse_app_url_shortcut(path: &Path) -> Option<(String, Option<PathBuf>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 65_536 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let content = if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    let mut url_val: Option<String> = None;
+    let mut icon_file: Option<PathBuf> = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim().trim_matches('"');
+        if key.eq_ignore_ascii_case("URL") && !val.is_empty() {
+            url_val = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("IconFile") && !val.is_empty() {
+            icon_file = Some(PathBuf::from(val));
+        }
+    }
+
+    let url_str = url_val?;
+    if !is_allowed_app_uri(&url_str) {
+        return None;
+    }
+    Some((url_str, icon_file))
+}
+
+pub(crate) fn is_uri_scheme_target(s: &str) -> bool {
+    let trimmed = s.trim();
+    let Some((scheme, rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    scheme.len() >= 2
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        && !rest.is_empty()
+}
+
+fn is_allowed_app_uri(url: &str) -> bool {
+    if !is_uri_scheme_target(url) {
+        return false;
+    }
+    let Some((scheme, _)) = url.trim().split_once(':') else {
+        return false;
+    };
+    !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "file" | "mailto" | "ftp" | "javascript" | "about" | "data"
+    )
 }
 
 struct ResolvedShortcut {
@@ -417,6 +603,7 @@ fn scan_store_apps(now_unix: i64, dedup: &mut AppDeduplicator) -> Result<(), Pla
             icon_hash: None,
             source: AppSource::StoreApp,
             updated_at: now_unix,
+            shortcut_path: None,
         });
     }
 
@@ -605,7 +792,11 @@ fn normalize_name_key(name: &str) -> String {
 
 fn normalize_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let mut s = raw.trim().replace('/', "\\");
+    let trimmed = raw.trim();
+    if is_uri_scheme_target(trimmed) {
+        return trimmed.to_lowercase();
+    }
+    let mut s = trimmed.replace('/', "\\");
     if let Some(stripped) = s.strip_prefix(r"\\?\") {
         s = stripped.to_string();
     }
@@ -688,7 +879,19 @@ impl AppDeduplicator {
                     .as_ref()
                     .and_then(|k| self.by_aumid.get(k).copied())
             })
-            .or_else(|| self.by_name.get(&name_key).copied());
+            .or_else(|| {
+                self.by_name.get(&name_key).copied().filter(|&idx| {
+                    let existing = &self.entries[idx];
+                    let existing_exec_key = existing
+                        .exec_path
+                        .as_deref()
+                        .map(|p| exec_dedup_key(p, existing.launch_args.as_deref()));
+                    match (&existing_exec_key, &exec_key) {
+                        (Some(ek), Some(ck)) => ek == ck,
+                        _ => true,
+                    }
+                })
+            });
 
         if let Some(idx) = existing_idx {
             let existing = &mut self.entries[idx];
@@ -713,6 +916,11 @@ impl AppDeduplicator {
                     existing.aumid = Some(aumid);
                 }
             }
+            if existing.shortcut_path.is_none() {
+                if let Some(sp) = candidate.shortcut_path {
+                    existing.shortcut_path = Some(sp);
+                }
+            }
 
             push_alt_name(&existing.name, &mut existing.alt_names, &candidate.name);
             for alt in candidate.alt_names {
@@ -729,7 +937,7 @@ impl AppDeduplicator {
         } else {
             let idx = self.entries.len();
             self.entries.push(candidate);
-            self.by_name.insert(name_key, idx);
+            self.by_name.entry(name_key).or_insert(idx);
             if let Some(k) = exec_key {
                 self.by_exec.insert(k, idx);
             }
@@ -751,5 +959,44 @@ impl AppDeduplicator {
         self.entries
             .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         self.entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_app_uri_filters_web_and_accepts_launcher_schemes() {
+        assert!(is_allowed_app_uri("steam://rungameid/730"));
+        assert!(is_allowed_app_uri("com.epicgames.launcher://apps/fn"));
+        assert!(!is_allowed_app_uri("https://example.com"));
+        assert!(!is_allowed_app_uri("http://example.com"));
+        assert!(!is_allowed_app_uri("file:///C:/test.exe"));
+        assert!(!is_allowed_app_uri("mailto:user@example.com"));
+        assert!(!is_allowed_app_uri(r"C:\Program Files\App\app.exe"));
+    }
+
+    #[test]
+    fn deduplicator_preserves_distinct_binaries_with_same_display_name() {
+        let mut dedup = AppDeduplicator::default();
+        for p in [r"C:\Python311\python.exe", r"C:\Python312\python.exe"] {
+            dedup.insert_or_merge(AppEntry {
+                id: String::new(),
+                name: "Python".to_string(),
+                alt_names: Vec::new(),
+                exec_path: Some(PathBuf::from(p)),
+                launch_args: None,
+                working_dir: None,
+                aumid: None,
+                icon_hash: None,
+                source: AppSource::StartMenu,
+                updated_at: 0,
+                shortcut_path: None,
+            });
+        }
+        let entries = dedup.into_entries();
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].id, entries[1].id);
     }
 }

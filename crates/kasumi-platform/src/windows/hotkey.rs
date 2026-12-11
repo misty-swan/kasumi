@@ -3,16 +3,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VK_BACK, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
-    VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    MOD_SHIFT, MOD_WIN, VK_BACK, VK_CONVERT, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+    VK_HOME, VK_INSERT, VK_KANA, VK_LEFT, VK_NEXT, VK_NONCONVERT, VK_OEM_1, VK_OEM_2, VK_OEM_3,
+    VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
@@ -168,9 +167,12 @@ fn run_hotkey_loop(
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
-        let _ = ready_tx.send(Err(PlatformError::Os(format!(
-            "RegisterHotKey failed: {err}"
-        ))));
+        let platform_err = if err.code() == HRESULT::from_win32(1409) {
+            PlatformError::HotkeyConflict(format!("{err}"))
+        } else {
+            PlatformError::Os(format!("RegisterHotKey failed: {err}"))
+        };
+        let _ = ready_tx.send(Err(platform_err));
         return;
     }
 
@@ -256,8 +258,13 @@ fn spec_to_vk(key: &str) -> Result<u32, PlatformError> {
         "Down" => Ok(VK_DOWN.0 as u32),
         "Left" => Ok(VK_LEFT.0 as u32),
         "Right" => Ok(VK_RIGHT.0 as u32),
+        "Muhenkan" => Ok(VK_NONCONVERT.0 as u32),
+        "Henkan" => Ok(VK_CONVERT.0 as u32),
+        "Kana" => Ok(VK_KANA.0 as u32),
+        "Pause" => Ok(VK_PAUSE.0 as u32),
+        "PrintScreen" => Ok(VK_SNAPSHOT.0 as u32),
         ";" => Ok(VK_OEM_1.0 as u32),
-        "=" => Ok(VK_OEM_PLUS.0 as u32),
+        "=" | "+" | "Plus" => Ok(VK_OEM_PLUS.0 as u32),
         "," => Ok(VK_OEM_COMMA.0 as u32),
         "-" => Ok(VK_OEM_MINUS.0 as u32),
         "." => Ok(VK_OEM_PERIOD.0 as u32),

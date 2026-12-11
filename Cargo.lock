@@ -1607,6 +1607,7 @@ dependencies = [
 name = "kasumi"
 version = "0.1.0"
 dependencies = [
+ "kasumi-core",
  "kasumi-daemon",
  "kasumi-platform",
  "kasumi-ui",
@@ -1636,6 +1637,7 @@ version = "0.1.0"
 dependencies = [
  "kasumi-core",
  "kasumi-platform",
+ "raw-window-handle",
  "sha2",
  "thiserror 2.0.21",
  "tokio",

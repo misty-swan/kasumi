@@ -156,24 +156,36 @@ impl IconExtractor for WindowsIconExtractor {
 
         let _com = ComGuard::init_sta()?;
 
-        // Store apps (AUMID present): extract via shell:AppsFolder\<aumid> + IShellItemImageFactory.
+        if let Some(shortcut_path) = entry.shortcut_path.as_deref().filter(|p| p.is_file()) {
+            if let Ok(Some(png)) = extract_shell_item_icon_png(shortcut_path.as_os_str(), size) {
+                return Ok(Some(png));
+            }
+        }
+
         if let Some(aumid) = entry
             .aumid
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match extract_store_icon_png(aumid, size) {
-                Ok(Some(png)) => return Ok(Some(png)),
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::debug!(aumid, "Store icon extraction failed: {err}");
-                }
+            let parsing_name = format!("shell:AppsFolder\\{aumid}");
+            if let Ok(Some(png)) = extract_shell_item_icon_png(OsStr::new(&parsing_name), size) {
+                return Ok(Some(png));
             }
         }
 
-        // Win32 apps (exec_path present): extract via SHGetFileInfoW + GetIconInfo.
-        if let Some(exec_path) = entry.exec_path.as_deref() {
+        if let Some(exec_path) = entry.exec_path.as_deref().filter(|p| p.is_file()) {
+            if let Ok(Some(png)) = extract_shell_item_icon_png(exec_path.as_os_str(), size) {
+                return Ok(Some(png));
+            }
+        }
+
+        if let Some(shortcut_path) = entry.shortcut_path.as_deref().filter(|p| p.is_file()) {
+            if let Ok(Some(png)) = extract_win32_icon_png(shortcut_path, size) {
+                return Ok(Some(png));
+            }
+        }
+        if let Some(exec_path) = entry.exec_path.as_deref().filter(|p| p.is_file()) {
             return extract_win32_icon_png(exec_path, size);
         }
 
@@ -181,15 +193,17 @@ impl IconExtractor for WindowsIconExtractor {
     }
 }
 
-/// Extracts an icon for a Microsoft Store / packaged app via `IShellItemImageFactory`.
-fn extract_store_icon_png(aumid: &str, size: u32) -> Result<Option<Vec<u8>>, PlatformError> {
-    let parsing_name = format!("shell:AppsFolder\\{aumid}");
-    let wide = to_wide_null(OsStr::new(&parsing_name));
+fn extract_shell_item_icon_png(
+    parsing_name: &OsStr,
+    size: u32,
+) -> Result<Option<Vec<u8>>, PlatformError> {
+    let wide = to_wide_null(parsing_name);
 
     let factory: IShellItemImageFactory =
         unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.map_err(|e| {
             PlatformError::Os(format!(
-                "SHCreateItemFromParsingName({parsing_name}) failed: {e}"
+                "SHCreateItemFromParsingName({}) failed: {e}",
+                parsing_name.to_string_lossy()
             ))
         })?;
 

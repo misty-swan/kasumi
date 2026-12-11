@@ -1,11 +1,23 @@
 use std::ffi::c_void;
 
+use kasumi_core::MonitorPolicy;
 use raw_window_handle::RawWindowHandle;
-use windows::Win32::Foundation::{BOOL, HWND};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::Foundation::{BOOL, HWND, POINT};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWM_WINDOW_CORNER_PREFERENCE,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext, ImmSetOpenStatus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowLongW,
+    AllowSetForegroundWindow, BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowLongW,
     GetWindowThreadProcessId, IsIconic, SetForegroundWindow, SetWindowLongW, SetWindowPos,
     ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW,
@@ -78,25 +90,21 @@ impl WindowHelper for WindowsWindowHelper {
                 return;
             }
 
-            // Fallback: temporarily attach input queue to the current foreground
-            // thread so Windows permits foreground activation from a hotkey-triggered UI.
-            let fg_hwnd = GetForegroundWindow();
-            if !fg_hwnd.0.is_null() && fg_hwnd != hwnd {
-                let current_tid = GetCurrentThreadId();
-                let fg_tid = GetWindowThreadProcessId(fg_hwnd, None);
-                if fg_tid != 0 && fg_tid != current_tid {
-                    let attached = AttachThreadInput(current_tid, fg_tid, true).as_bool();
-                    let _ = BringWindowToTop(hwnd);
-                    let _ = SetForegroundWindow(hwnd);
-                    if attached {
-                        let _ = AttachThreadInput(current_tid, fg_tid, false);
-                    }
-                    return;
-                }
-            }
-
-            let _ = BringWindowToTop(hwnd);
+            // Safe foreground-lock bypass: emit a single unassigned keyup input
+            // instead of AttachThreadInput so a hung foreground app cannot freeze Kasumi.
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0xFF),
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            };
+            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
             let _ = SetForegroundWindow(hwnd);
+            let _ = BringWindowToTop(hwnd);
         }
     }
 
@@ -128,6 +136,106 @@ impl WindowHelper for WindowsWindowHelper {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
+
+            let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+        }
+    }
+
+    fn position_on_monitor(
+        &self,
+        window_handle: RawWindowHandle,
+        logical_width: f32,
+        logical_height: f32,
+        policy: MonitorPolicy,
+    ) {
+        let Some(hwnd) = extract_hwnd(window_handle) else {
+            return;
+        };
+
+        unsafe {
+            let hmon = match policy {
+                MonitorPolicy::Cursor => {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+                    } else {
+                        MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+                    }
+                }
+                MonitorPolicy::ActiveWindow => {
+                    let fg = GetForegroundWindow();
+                    if !fg.0.is_null() && fg != hwnd {
+                        MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+                    } else {
+                        MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+                    }
+                }
+                MonitorPolicy::Primary => {
+                    MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+                }
+            };
+
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return;
+            }
+
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err()
+                || dpi_x == 0
+            {
+                dpi_x = 96;
+            }
+            let scale = (dpi_x as f32) / 96.0;
+
+            let phys_w = (logical_width.max(1.0) * scale).round() as i32;
+            let phys_h = (logical_height.max(1.0) * scale).round() as i32;
+            let work = mi.rcWork;
+            let work_w = (work.right - work.left).max(1);
+            let work_h = (work.bottom - work.top).max(1);
+
+            let x = (work.left + (work_w - phys_w) / 2).max(work.left);
+            let max_y = (work.bottom - phys_h).max(work.top);
+            let y = (work.top + ((work_h as f32) * 0.24).round() as i32).min(max_y);
+
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                phys_w,
+                phys_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn is_window_foreground(&self, window_handle: RawWindowHandle) -> bool {
+        let Some(hwnd) = extract_hwnd(window_handle) else {
+            return false;
+        };
+        unsafe { GetForegroundWindow() == hwnd }
+    }
+
+    fn is_pid_foreground(&self, pid: u32) -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return false;
+            }
+            let mut fg_pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            fg_pid == pid
         }
     }
 }

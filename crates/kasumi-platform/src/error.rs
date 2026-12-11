@@ -15,6 +15,9 @@ pub enum PlatformError {
     #[error("Invalid hotkey specification: {0}")]
     InvalidHotkey(String),
 
+    #[error("Hotkey already registered by another application: {0}")]
+    HotkeyConflict(String),
+
     #[error("File watcher error: {0}")]
     Notify(String),
 }

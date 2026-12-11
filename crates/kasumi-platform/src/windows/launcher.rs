@@ -4,10 +4,16 @@ use std::path::Path;
 
 use kasumi_core::{AppEntry, AppSource};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Power::SetSuspendState;
+use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IApplicationActivationManager, ShellExecuteExW, AO_NONE,
     SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
@@ -69,6 +75,10 @@ fn resolve_working_dir<'a>(exec_path: &'a Path, working_dir: Option<&'a Path>) -
         if !dir.as_os_str().is_empty() && dir.is_dir() {
             return Some(dir);
         }
+    }
+
+    if super::scanner::is_uri_scheme_target(&exec_path.to_string_lossy()) {
+        return None;
     }
 
     if exec_path.is_dir() {
@@ -256,8 +266,9 @@ impl AppLauncher for WindowsAppLauncher {
                 ))
             })?;
 
+        let is_uri = super::scanner::is_uri_scheme_target(&exec_path.to_string_lossy());
         let working_dir = resolve_working_dir(exec_path, entry.working_dir.as_deref());
-        let (verb, verb_label) = if elevated {
+        let (verb, verb_label) = if elevated && !is_uri {
             (w!("runas"), "runas")
         } else {
             (w!("open"), "open")
@@ -267,7 +278,11 @@ impl AppLauncher for WindowsAppLauncher {
             verb,
             verb_label,
             exec_path,
-            entry.launch_args.as_deref(),
+            if is_uri {
+                None
+            } else {
+                entry.launch_args.as_deref()
+            },
             working_dir,
         );
 
@@ -297,7 +312,10 @@ impl AppLauncher for WindowsAppLauncher {
         let dir = entry
             .exec_path
             .as_deref()
-            .filter(|p| !p.as_os_str().is_empty())
+            .filter(|p| {
+                !p.as_os_str().is_empty()
+                    && !super::scanner::is_uri_scheme_target(&p.to_string_lossy())
+            })
             .and_then(|p| {
                 if p.is_dir() {
                     Some(p)
@@ -310,6 +328,13 @@ impl AppLauncher for WindowsAppLauncher {
                 entry
                     .working_dir
                     .as_deref()
+                    .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+            })
+            .or_else(|| {
+                entry
+                    .shortcut_path
+                    .as_deref()
+                    .and_then(|p| p.parent())
                     .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
             })
             .ok_or_else(|| {
@@ -333,5 +358,86 @@ impl AppLauncher for WindowsAppLauncher {
                 entry.name
             ))
         })
+    }
+
+    fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(PlatformError::Os(
+                "cannot open empty URL or path".to_string(),
+            ));
+        }
+        shell_execute(w!("open"), "open", Path::new(trimmed), None, None)
+    }
+
+    fn open_text_file(&self, path: &Path) -> Result<(), PlatformError> {
+        if shell_execute(w!("open"), "open", path, None, None).is_ok() {
+            return Ok(());
+        }
+        let quoted = format!("\"{}\"", path.display());
+        shell_execute(
+            w!("open"),
+            "open",
+            Path::new("notepad.exe"),
+            Some(&quoted),
+            path.parent(),
+        )
+    }
+
+    fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
+        struct ClipboardGuard;
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseClipboard();
+                }
+            }
+        }
+
+        unsafe {
+            OpenClipboard(HWND::default())
+                .map_err(|err| PlatformError::Os(format!("OpenClipboard failed: {err}")))?;
+            let _guard = ClipboardGuard;
+
+            EmptyClipboard()
+                .map_err(|err| PlatformError::Os(format!("EmptyClipboard failed: {err}")))?;
+
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let byte_len = wide.len() * std::mem::size_of::<u16>();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len)
+                .map_err(|err| PlatformError::Os(format!("GlobalAlloc failed: {err}")))?;
+
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                let _ = GlobalFree(hmem);
+                return Err(PlatformError::Os("GlobalLock returned null".to_string()));
+            }
+
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
+            let _ = GlobalUnlock(hmem);
+
+            if let Err(err) = SetClipboardData(13, HANDLE(hmem.0)) {
+                let _ = GlobalFree(hmem);
+                return Err(PlatformError::Os(format!("SetClipboardData failed: {err}")));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn lock_workstation(&self) -> Result<(), PlatformError> {
+        unsafe { LockWorkStation() }
+            .map_err(|err| PlatformError::Os(format!("LockWorkStation failed: {err}")))
+    }
+
+    fn sleep_system(&self) -> Result<(), PlatformError> {
+        let ok = unsafe { SetSuspendState(false, false, false) }.as_bool();
+        if ok {
+            Ok(())
+        } else {
+            Err(PlatformError::Os(
+                "SetSuspendState returned false".to_string(),
+            ))
+        }
     }
 }

@@ -98,6 +98,21 @@ impl AppLauncher for UnixStubLauncher {
             "UnixStubLauncher::open_install_dir is a development stub".to_string(),
         ))
     }
+
+    fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError> {
+        tracing::info!(target, "UnixStubLauncher::open_url_or_path (stub)");
+        Ok(())
+    }
+
+    fn open_text_file(&self, path: &Path) -> Result<(), PlatformError> {
+        tracing::info!(path = %path.display(), "UnixStubLauncher::open_text_file (stub)");
+        Ok(())
+    }
+
+    fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
+        tracing::debug!(len = text.len(), "UnixStubLauncher::set_clipboard_text (stub)");
+        Ok(())
+    }
 }
 
 /// Safe stub window and IME helper for Linux / Unix development environments.

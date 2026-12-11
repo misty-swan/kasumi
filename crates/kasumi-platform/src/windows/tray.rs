@@ -1,46 +1,63 @@
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Mutex, Once};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_FLAGS,
-    MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_POPUP,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem,
+    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, IDI_APPLICATION,
+    IMAGE_FLAGS, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP,
 };
 
 use crate::error::PlatformError;
-use crate::traits::{TrayAction, TrayHandle, TrayIcon};
+use crate::traits::{TrayAction, TrayHandle, TrayIcon, TrayMenuState};
 
 const TRAY_ICON_ID: u32 = 1;
 const WM_APP_STOP: u32 = WM_APP + 1;
+const WM_APP_UPDATE_STATE: u32 = WM_APP + 2;
+const WM_APP_NOTIFY: u32 = WM_APP + 3;
 const WM_APP_TRAY: u32 = WM_APP + 10;
+const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 const IDM_OPEN: usize = 1001;
 const IDM_CONFIG: usize = 1002;
 const IDM_EXIT: usize = 1003;
+const IDM_REBUILD_INDEX: usize = 1004;
+const IDM_RELOAD_CONFIG: usize = 1005;
+const IDM_TOGGLE_AUTOSTART: usize = 1006;
+const IDM_VERSION_INFO: usize = 1007;
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("KasumiTrayMessageWindow");
 
 static TRAY_ICO_BYTES: &[u8] = include_bytes!("../../../../packaging/windows/kasumi.ico");
 static REGISTER_CLASS_ONCE: Once = Once::new();
 
+struct PendingNotification {
+    title: String,
+    body: String,
+    is_warning: bool,
+}
+
 /// Handle returned by [`WindowsTrayIcon::start`] that removes the tray icon
 /// and terminates the message loop thread when stopped or dropped.
 pub struct WindowsTrayHandle {
     hwnd: AtomicUsize,
+    menu_state: Arc<Mutex<TrayMenuState>>,
+    notifications: Arc<Mutex<VecDeque<PendingNotification>>>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -60,6 +77,32 @@ impl TrayHandle for WindowsTrayHandle {
                     let _ = handle.join();
                 }
             }
+        }
+    }
+
+    fn update_state(&self, state: TrayMenuState) {
+        if let Ok(mut guard) = self.menu_state.lock() {
+            *guard = state;
+        }
+        let raw_hwnd = self.hwnd.load(Ordering::Acquire);
+        if raw_hwnd != 0 {
+            let hwnd = HWND(raw_hwnd as *mut c_void);
+            let _ = unsafe { PostMessageW(hwnd, WM_APP_UPDATE_STATE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
+    fn notify(&self, title: &str, body: &str, is_warning: bool) {
+        if let Ok(mut guard) = self.notifications.lock() {
+            guard.push_back(PendingNotification {
+                title: title.to_string(),
+                body: body.to_string(),
+                is_warning,
+            });
+        }
+        let raw_hwnd = self.hwnd.load(Ordering::Acquire);
+        if raw_hwnd != 0 {
+            let hwnd = HWND(raw_hwnd as *mut c_void);
+            let _ = unsafe { PostMessageW(hwnd, WM_APP_NOTIFY, WPARAM(0), LPARAM(0)) };
         }
     }
 }
@@ -88,18 +131,34 @@ impl TrayIcon for WindowsTrayIcon {
         on_action: Box<dyn Fn(TrayAction) + Send + Sync>,
     ) -> Result<Box<dyn TrayHandle>, PlatformError> {
         let tooltip_owned = tooltip.to_string();
+        let menu_state = Arc::new(Mutex::new(TrayMenuState {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            ..Default::default()
+        }));
+        let notifications = Arc::new(Mutex::new(VecDeque::new()));
+
+        let menu_state_thread = Arc::clone(&menu_state);
+        let notifications_thread = Arc::clone(&notifications);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize, PlatformError>>(1);
 
         let join_handle = thread::Builder::new()
             .name("kasumi-tray".to_string())
             .spawn(move || {
-                run_tray_loop(&tooltip_owned, on_action, ready_tx);
+                run_tray_loop(
+                    &tooltip_owned,
+                    menu_state_thread,
+                    notifications_thread,
+                    on_action,
+                    ready_tx,
+                );
             })
             .map_err(PlatformError::Io)?;
 
         match ready_rx.recv() {
             Ok(Ok(raw_hwnd)) => Ok(Box::new(WindowsTrayHandle {
                 hwnd: AtomicUsize::new(raw_hwnd),
+                menu_state,
+                notifications,
                 join_handle: Mutex::new(Some(join_handle)),
             })),
             Ok(Err(err)) => {
@@ -121,11 +180,16 @@ struct TrayWindowState {
     hicon: HICON,
     owns_hicon: bool,
     taskbar_created_msg: u32,
+    menu_state: Arc<Mutex<TrayMenuState>>,
+    notifications: Arc<Mutex<VecDeque<PendingNotification>>>,
+    last_notify_was_warning: bool,
     on_action: Box<dyn Fn(TrayAction) + Send + Sync>,
 }
 
 fn run_tray_loop(
     tooltip: &str,
+    menu_state: Arc<Mutex<TrayMenuState>>,
+    notifications: Arc<Mutex<VecDeque<PendingNotification>>>,
     on_action: Box<dyn Fn(TrayAction) + Send + Sync>,
     ready_tx: mpsc::SyncSender<Result<usize, PlatformError>>,
 ) {
@@ -170,6 +234,9 @@ fn run_tray_loop(
         hicon,
         owns_hicon,
         taskbar_created_msg,
+        menu_state,
+        notifications,
+        last_notify_was_warning: false,
         on_action,
     });
     let state_ptr = Box::into_raw(state);
@@ -264,9 +331,56 @@ unsafe extern "system" fn tray_wnd_proc(
                     (state.on_action)(TrayAction::OpenLauncher);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    show_context_menu(hwnd, &*state.on_action);
+                    let snapshot = state
+                        .menu_state
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    show_context_menu(hwnd, &snapshot, &*state.on_action);
+                }
+                NIN_BALLOONUSERCLICK => {
+                    if state.last_notify_was_warning {
+                        (state.on_action)(TrayAction::OpenConfig);
+                    } else {
+                        (state.on_action)(TrayAction::OpenLauncher);
+                    }
                 }
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_STATE => {
+            if let Ok(guard) = state.menu_state.lock() {
+                let tip = format_tooltip(&guard);
+                encode_tip(&tip, &mut state.nid.szTip);
+            }
+            state.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &state.nid);
+            LRESULT(0)
+        }
+        WM_APP_NOTIFY => {
+            let pending: Vec<PendingNotification> = state
+                .notifications
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            for notif in pending {
+                state.last_notify_was_warning = notif.is_warning;
+                let mut info_nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: TRAY_ICON_ID,
+                    uFlags: NIF_INFO,
+                    dwInfoFlags: if notif.is_warning {
+                        NIIF_WARNING
+                    } else {
+                        NIIF_INFO
+                    },
+                    ..Default::default()
+                };
+                encode_wide_buf(&notif.title, &mut info_nid.szInfoTitle);
+                encode_wide_buf(&notif.body, &mut info_nid.szInfo);
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &info_nid);
             }
             LRESULT(0)
         }
@@ -288,7 +402,11 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
-unsafe fn show_context_menu(hwnd: HWND, on_action: &(dyn Fn(TrayAction) + Send + Sync)) {
+unsafe fn show_context_menu(
+    hwnd: HWND,
+    menu_state: &TrayMenuState,
+    on_action: &(dyn Fn(TrayAction) + Send + Sync),
+) {
     let mut pt = POINT::default();
     if GetCursorPos(&mut pt).is_err() {
         return;
@@ -298,14 +416,75 @@ unsafe fn show_context_menu(hwnd: HWND, on_action: &(dyn Fn(TrayAction) + Send +
         return;
     };
 
-    let _ = AppendMenuW(hmenu, MF_STRING, IDM_OPEN, w!("Kasumi を開く"));
+    let open_label = if menu_state.hotkey_conflict {
+        "Kasumi を開く\t(ホットキー競合)".to_string()
+    } else if !menu_state.hotkey_label.is_empty() {
+        format!("Kasumi を開く\t{}", menu_state.hotkey_label)
+    } else {
+        "Kasumi を開く".to_string()
+    };
+    let open_wide = to_wide_null(&open_label);
+    let _ = AppendMenuW(hmenu, MF_STRING, IDM_OPEN, PCWSTR(open_wide.as_ptr()));
+    let _ = SetMenuDefaultItem(hmenu, IDM_OPEN as u32, 0);
+
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    if menu_state.is_scanning {
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | MF_GRAYED,
+            IDM_REBUILD_INDEX,
+            w!("インデックス更新中..."),
+        );
+    } else {
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            IDM_REBUILD_INDEX,
+            w!("インデックスを再構築"),
+        );
+    }
+
     let _ = AppendMenuW(
         hmenu,
         MF_STRING,
         IDM_CONFIG,
         w!("設定ファイルを開く (config.toml)"),
     );
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        IDM_RELOAD_CONFIG,
+        w!("設定を再読み込み"),
+    );
+
+    let autostart_flags = MF_STRING
+        | if menu_state.autostart_enabled {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+    let _ = AppendMenuW(
+        hmenu,
+        autostart_flags,
+        IDM_TOGGLE_AUTOSTART,
+        w!("Windows 起動時に自動起動"),
+    );
+
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    let ver = if menu_state.version.is_empty() {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        menu_state.version.as_str()
+    };
+    let ver_wide = to_wide_null(&format!("Kasumi v{ver}"));
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING | MF_GRAYED | MF_DISABLED,
+        IDM_VERSION_INFO,
+        PCWSTR(ver_wide.as_ptr()),
+    );
     let _ = AppendMenuW(hmenu, MF_STRING, IDM_EXIT, w!("終了"));
 
     let _ = SetForegroundWindow(hwnd);
@@ -323,22 +502,54 @@ unsafe fn show_context_menu(hwnd: HWND, on_action: &(dyn Fn(TrayAction) + Send +
 
     match cmd.0 as usize {
         IDM_OPEN => on_action(TrayAction::OpenLauncher),
+        IDM_REBUILD_INDEX if !menu_state.is_scanning => on_action(TrayAction::RebuildIndex),
         IDM_CONFIG => on_action(TrayAction::OpenConfig),
+        IDM_RELOAD_CONFIG => on_action(TrayAction::ReloadConfig),
+        IDM_TOGGLE_AUTOSTART => on_action(TrayAction::ToggleAutostart),
         IDM_EXIT => on_action(TrayAction::Exit),
         _ => {}
     }
 }
 
-fn encode_tip(tooltip: &str, dest: &mut [u16; 128]) {
+fn format_tooltip(state: &TrayMenuState) -> String {
+    if state.hotkey_conflict {
+        if state.hotkey_label.is_empty() {
+            "Kasumi (ホットキー競合)".to_string()
+        } else {
+            format!("Kasumi (ホットキー競合: {})", state.hotkey_label)
+        }
+    } else if state.hotkey_label.is_empty() {
+        "Kasumi".to_string()
+    } else {
+        format!("Kasumi ({})", state.hotkey_label)
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn encode_wide_buf(text: &str, dest: &mut [u16]) {
+    if dest.is_empty() {
+        return;
+    }
     let mut i = 0usize;
-    for unit in tooltip.encode_utf16() {
-        if i + 1 >= dest.len() {
+    for ch in text.chars() {
+        let mut buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut buf);
+        if i + encoded.len() >= dest.len() {
             break;
         }
-        dest[i] = unit;
-        i += 1;
+        for &unit in encoded.iter() {
+            dest[i] = unit;
+            i += 1;
+        }
     }
     dest[i] = 0;
+}
+
+fn encode_tip(tooltip: &str, dest: &mut [u16; 128]) {
+    encode_wide_buf(tooltip, dest);
 }
 
 fn load_tray_hicon() -> (HICON, bool) {
@@ -433,5 +644,22 @@ mod tests {
         let long = "あ".repeat(200);
         encode_tip(&long, &mut buf);
         assert_eq!(buf[127], 0);
+    }
+
+    #[test]
+    fn format_tooltip_reflects_conflict_and_normal_states() {
+        let normal = TrayMenuState {
+            hotkey_label: "Alt+Space".to_string(),
+            hotkey_conflict: false,
+            ..Default::default()
+        };
+        assert_eq!(format_tooltip(&normal), "Kasumi (Alt+Space)");
+
+        let conflict = TrayMenuState {
+            hotkey_label: "Alt+Space".to_string(),
+            hotkey_conflict: true,
+            ..Default::default()
+        };
+        assert_eq!(format_tooltip(&conflict), "Kasumi (ホットキー競合: Alt+Space)");
     }
 }

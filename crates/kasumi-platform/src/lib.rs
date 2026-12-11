@@ -21,7 +21,8 @@ use std::sync::Arc;
 pub use error::PlatformError;
 pub use traits::{
     should_exclude_entry, AppLauncher, AppScanner, AutostartManager, FileWatcher, HotkeyHandle,
-    HotkeyListener, HotkeySpec, IconExtractor, TrayAction, TrayHandle, TrayIcon, WindowHelper,
+    HotkeyListener, HotkeySpec, IconExtractor, TrayAction, TrayHandle, TrayIcon, TrayMenuState,
+    WindowHelper,
 };
 
 /// Returns the default [`AppScanner`] for the current operating system.
