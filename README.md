@@ -47,6 +47,21 @@ Windows 10 (21H2 以降) / Windows 11 (x86_64) を対象に、高速なアプリ
 .\kasumi.exe --disable-autostart
 ```
 
+### Scoop による導入・更新
+
+```powershell
+scoop install https://github.com/misty-swan/kasumi/releases/latest/download/kasumi.json
+scoop update kasumi
+```
+
+### アップデート方法（内蔵自己更新）
+
+SHA-256 検証付きの自己更新機能を内蔵しており、インストーラー版（`/VERYSILENT` 更新）とポータブル版（`.exe.old` 退避更新）の両方で自動更新・再起動できます。
+
+- **システムトレイ:** 右クリックメニューから「アップデートを確認」または「vX.Y.Z にアップデートして再起動」を選択
+- **コマンドパレット:** ランチャーで `> update`（新バージョン検出時は `update` / `アップデート` / `更新` でも表示）を実行
+- **CLI:** `kasumi --check-update`（確認）/ `kasumi --update`（ダウンロード・検証・更新適用）
+
 ## 基本操作・ビルトイン機能
 
 | キー | 動作 |
@@ -75,6 +90,7 @@ reset_ime_on_show = true      # 表示時に IME を自動でオフにする
 web_fallback = true           # 0 件時に Web 検索フォールバック候補を表示
 max_results = 10
 autostart = false
+check_updates = true          # バックグラウンドでの最新バージョン自動確認（24時間周期）
 extra_scan_dirs = ["C:\\PortableApps"]
 excluded_apps = ["Uninstall"]
 pinned_apps = ["Visual Studio Code"]
@@ -92,6 +108,7 @@ code = "Visual Studio Code"
 | `--show` / `--toggle` | 常駐デーモンのランチャーを表示 / トグル（未起動時は起動＋表示） |
 | `--ui [--hidden]` | 検索ウィンドウ UI を起動（`--hidden` で非表示プリウォーム起動） |
 | `--enable-autostart` / `--disable-autostart` | Windows ログイン時の自動起動を登録 / 解除 |
+| `--check-update` / `--update` | 最新バージョンの確認 / SHA-256 検証付き自己更新の実行 |
 | `--config <PATH>` / `-V` / `-h` | 設定ファイル指定 / バージョン表示 / ヘルプ表示 |
 
 ## アーキテクチャ
@@ -123,7 +140,9 @@ kasumi/
 │   ├── kasumi-platform/  # OS 抽象化トレイトと OS 別実装（Windows 実装 / macOS・Unix スタブ）
 │   ├── kasumi-daemon/    # デーモン本体、IPC サーバー、UI プロセス管理
 │   └── kasumi-ui/        # Iced フロントエンド
-├── packaging/windows/    # Inno Setup インストーラー定義
+├── packaging/
+│   ├── windows/          # Inno Setup インストーラー定義
+│   └── scoop/            # Scoop パッケージマニフェスト (kasumi.json)
 └── docs/                 # 仕様書・アーキテクチャ・OS 連携設計
 ```
 
@@ -172,7 +191,7 @@ Get-Process kasumi | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Priva
 
 ## コード署名・プライバシー
 
-- **プライバシー:** ローカル環境だけで動作し、テレメトリや利用状況の外部送信は一切行いません。
+- **プライバシー:** テレメトリや検索履歴・利用状況の外部送信は一切行いません。アップデート確認機能（既定オン）のみ最新バージョン確認のため GitHub Releases API へアクセスしますが、`config.toml` の `check_updates = false` で完全に無効化できます。
 - **コード署名ポリシー:** 公式リリース配布物の署名方針は [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md) に記載しています。
 - **セキュリティ・行動規範:** [SECURITY.md](./SECURITY.md) / [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md)
 

@@ -21,7 +21,7 @@ use raw_window_handle::RawWindowHandle;
 use crate::error::PlatformError;
 use crate::traits::{
     AppLauncher, AppScanner, AutostartManager, HotkeyHandle, HotkeyListener, HotkeySpec,
-    IconExtractor, TrayAction, TrayHandle, TrayIcon, WindowHelper,
+    IconExtractor, TrayAction, TrayHandle, TrayIcon, Updater, WindowHelper,
 };
 
 /// Stub application scanner for macOS.
@@ -234,5 +234,36 @@ impl TrayIcon for MacosTrayIcon {
     ) -> Result<Box<dyn TrayHandle>, PlatformError> {
         tracing::debug!("MacosTrayIcon::start is a no-op stub in v0.1");
         Ok(Box::new(MacosTrayHandle))
+    }
+}
+
+/// Stub updater for macOS.
+#[derive(Debug, Default)]
+pub struct MacosUpdater;
+
+impl MacosUpdater {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Updater for MacosUpdater {
+    fn fetch_latest_release(
+        &self,
+        _current_version: &str,
+    ) -> Result<kasumi_core::ReleaseInfo, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "MacosUpdater::fetch_latest_release is not implemented in v0.1".to_string(),
+        ))
+    }
+
+    fn download_and_spawn_update(
+        &self,
+        _release: &kasumi_core::ReleaseInfo,
+        _current_exe: &Path,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "MacosUpdater::download_and_spawn_update is not implemented in v0.1".to_string(),
+        ))
     }
 }

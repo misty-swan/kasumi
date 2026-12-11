@@ -255,6 +255,8 @@ pub enum TrayAction {
     ReloadConfig,
     /// Toggle OS login autostart registration.
     ToggleAutostart,
+    /// Check for updates or apply an already-discovered update.
+    CheckOrApplyUpdate,
     /// Exit the Kasumi daemon cleanly.
     Exit,
 }
@@ -267,6 +269,7 @@ pub struct TrayMenuState {
     pub autostart_enabled: bool,
     pub is_scanning: bool,
     pub version: String,
+    pub available_update: Option<String>,
 }
 
 /// Handle returned by [`TrayIcon::start`] to remove the tray icon and stop its event loop.
@@ -283,6 +286,42 @@ pub trait TrayIcon: Send + Sync {
         tooltip: &str,
         on_action: Box<dyn Fn(TrayAction) + Send + Sync>,
     ) -> Result<Box<dyn TrayHandle>, PlatformError>;
+}
+
+/// Checks for new Kasumi releases and applies verified self-updates.
+pub trait Updater: Send + Sync {
+    fn fetch_latest_release(
+        &self,
+        current_version: &str,
+    ) -> Result<kasumi_core::ReleaseInfo, PlatformError>;
+
+    fn download_and_spawn_update(
+        &self,
+        release: &kasumi_core::ReleaseInfo,
+        current_exe: &Path,
+    ) -> Result<(), PlatformError>;
+}
+
+/// Returns the sibling `<filename>.old` path used for portable self-update replacement.
+pub(crate) fn old_executable_path(exe_path: &Path) -> PathBuf {
+    let mut os = exe_path.as_os_str().to_os_string();
+    os.push(".old");
+    PathBuf::from(os)
+}
+
+pub(crate) fn cleanup_old_executable_at(exe_path: &Path) {
+    let old_path = old_executable_path(exe_path);
+    if old_path.is_file() {
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
+/// Silently deletes `<current_exe>.old` in the executable's directory if left behind
+/// by a previous portable self-update.
+pub fn cleanup_old_executable() {
+    if let Ok(exe) = std::env::current_exe() {
+        cleanup_old_executable_at(&exe);
+    }
 }
 
 /// Watches application directories for filesystem changes using `notify`.
@@ -516,5 +555,28 @@ mod tests {
             Some(Path::new(r"C:\Program Files\SomeApp\uninstall_helper.exe")),
             &[]
         ));
+    }
+
+    #[test]
+    fn tray_menu_state_default_and_old_exe_cleanup() {
+        let st = TrayMenuState::default();
+        assert_eq!(st.available_update, None);
+
+        let dir = std::env::temp_dir().join(format!("kasumi-old-exe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exe = dir.join("kasumi.exe");
+        let old = old_executable_path(&exe);
+        assert_eq!(old, dir.join("kasumi.exe.old"));
+
+        std::fs::write(&exe, b"new").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+
+        cleanup_old_executable_at(&exe);
+        assert!(exe.exists());
+        assert!(!old.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

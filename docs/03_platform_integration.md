@@ -60,6 +60,7 @@ pub enum TrayAction {
     OpenConfig,
     ReloadConfig,
     ToggleAutostart,
+    CheckOrApplyUpdate,
     Exit,
 }
 
@@ -69,6 +70,7 @@ pub struct TrayMenuState {
     pub autostart_enabled: bool,
     pub is_scanning: bool,
     pub version: String,
+    pub available_update: Option<String>,
 }
 
 pub trait TrayHandle: Send {
@@ -83,6 +85,15 @@ pub trait TrayIcon: Send + Sync {
         tooltip: &str,
         on_action: Box<dyn Fn(TrayAction) + Send + Sync>,
     ) -> Result<Box<dyn TrayHandle>, PlatformError>;
+}
+
+pub trait Updater: Send + Sync {
+    fn fetch_latest_release(&self, current_version: &str) -> Result<ReleaseInfo, PlatformError>;
+    fn download_and_spawn_update(
+        &self,
+        release: &ReleaseInfo,
+        current_exe: &Path,
+    ) -> Result<(), PlatformError>;
 }
 ```
 
@@ -135,6 +146,14 @@ Windows API の呼び出しには Microsoft 公式の `windows` クレート（`
 - **配布形態:**
   - **Inno Setup インストーラー（`packaging/windows/kasumi.iss`）:** `PrivilegesRequired=lowest` により UAC 昇格不要で `%LOCALAPPDATA%\Programs\Kasumi` へ導入する（日英 UI、スタートメニュー登録、ログイン時自動起動タスク、更新・アンインストール時の実行中プロセス自動終了に対応）。
   - **ポータブル ZIP（`kasumi-windows-x86_64.zip`）:** 単一の `kasumi.exe` を任意のフォルダへ展開してそのまま利用できる。
+  - **Scoop マニフェスト（`packaging/scoop/kasumi.json`）:** GitHub Release アセットとしても自動生成・添付し、`scoop install` / `scoop update` に対応する。
+
+### 2.7 内蔵アップデータ（WinHTTP + SHA-256 検証 + 自己更新）
+- **外部 HTTP クレート不要の HTTPS 通信:** OS 標準の WinHTTP API（`WinHttpOpen` + `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY` + `WINHTTP_FLAG_SECURE`）で GitHub Releases API および公式アセット（`https://github.com/misty-swan/kasumi/releases/` 限定）を取得し、バイナリ肥大化を防ぐ。
+- **厳密な整合性検証:** `SHA256SUMS.txt` を取得し、ダウンロードしたインストーラーまたはポータブル ZIP の SHA-256 ダイジェストを検証してから更新処理を続行する。
+- **導入形態に応じた自動更新:**
+  - **インストーラー環境（同ディレクトリに `unins000.exe` が存在）:** 非表示バッチ経由で `kasumi-setup-x86_64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART` を起動し、現在のデーモンをクリーンシャットダウンした上で上書き更新後に `--daemon` で再起動する。
+  - **ポータブル環境:** `tar.exe -xf` で新バイナリを展開し、非表示バッチと現行 `kasumi.exe` の `.exe.old` リネーム退避によって実行中ロックを回避して差し替え、`--daemon` で再起動する（残った `kasumi.exe.old` は次回起動冒頭の `cleanup_old_executable()` で自動削除する）。
 
 ## 3. macOS 実装メモ（Tier 2 / v0.2 以降）
 

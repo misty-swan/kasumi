@@ -7,6 +7,7 @@ pub mod ipc;
 pub mod model;
 pub mod romaji;
 pub mod search;
+pub mod updater;
 
 pub use calc::{evaluate_expression, CalcResult};
 pub use config::{
@@ -31,4 +32,10 @@ pub use model::{
 pub use romaji::{builtin_japanese_synonyms, romaji_to_hiragana};
 pub use search::{
     compute_highlight_char_mask, normalize_query_key, SearchEngine, SearchOptions,
+};
+pub use updater::{
+    is_newer_version, parse_github_latest_release_json, parse_semver, parse_sha256sums,
+    verify_sha256, ReleaseInfo, ALLOWED_DOWNLOAD_URL_PREFIX, ALLOWED_HTML_URL_PREFIX,
+    CHECKSUMS_ASSET_NAME, GITHUB_LATEST_RELEASE_API_URL, INSTALLER_ASSET_NAME,
+    PORTABLE_ZIP_ASSET_NAME,
 };

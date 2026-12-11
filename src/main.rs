@@ -25,6 +25,8 @@ enum Mode {
     Ui,
     EnableAutostart,
     DisableAutostart,
+    CheckUpdate,
+    Update,
     Version,
     Help,
 }
@@ -55,6 +57,8 @@ fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<CliArgs, Stri
             "--hidden" => ui_hidden = true,
             "--enable-autostart" => set_mode(&mut mode, Mode::EnableAutostart)?,
             "--disable-autostart" => set_mode(&mut mode, Mode::DisableAutostart)?,
+            "--check-update" => set_mode(&mut mode, Mode::CheckUpdate)?,
+            "--update" => set_mode(&mut mode, Mode::Update)?,
             "--version" | "-V" => set_mode(&mut mode, Mode::Version)?,
             "--help" | "-h" => set_mode(&mut mode, Mode::Help)?,
             "--config" => {
@@ -90,7 +94,7 @@ fn set_mode(slot: &mut Option<Mode>, next: Mode) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "Kasumi v{VERSION} - Lightweight, keyboard-first application launcher\n\nUSAGE:\n    kasumi [MODE] [OPTIONS]\n\nMODES:\n    (引数なし)             未起動なら起動して画面表示、常駐中ならランチャーを表示\n    --daemon               バックグラウンドでサイレント常駐\n    --show                 ランチャーを表示（未起動ならデーモン起動＋表示）\n    --toggle               ランチャー表示/非表示を切替（未起動なら起動＋表示）\n    --ui [--hidden]        検索ウィンドウ UI プロセスとして起動\n    --enable-autostart     OS ログイン時の自動起動を有効化\n    --disable-autostart    OS ログイン時の自動起動を無効化\n\nOPTIONS:\n    --config <PATH>        使用する config.toml のパスを指定\n    -V, --version          バージョン情報を表示\n    -h, --help             このヘルプメッセージを表示"
+        "Kasumi v{VERSION} - Lightweight, keyboard-first application launcher\n\nUSAGE:\n    kasumi [MODE] [OPTIONS]\n\nMODES:\n    (引数なし)             未起動なら起動して画面表示、常駐中ならランチャーを表示\n    --daemon               バックグラウンドでサイレント常駐\n    --show                 ランチャーを表示（未起動ならデーモン起動＋表示）\n    --toggle               ランチャー表示/非表示を切替（未起動なら起動＋表示）\n    --ui [--hidden]        検索ウィンドウ UI プロセスとして起動\n    --enable-autostart     OS ログイン時の自動起動を有効化\n    --disable-autostart    OS ログイン時の自動起動を無効化\n    --check-update         GitHub Releases の最新バージョンを確認\n    --update               最新バージョンをダウンロード・検証して自己更新\n\nOPTIONS:\n    --config <PATH>        使用する config.toml のパスを指定\n    -V, --version          バージョン情報を表示\n    -h, --help             このヘルプメッセージを表示"
     );
 }
 
@@ -165,8 +169,44 @@ fn run_disable_autostart() -> Result<(), String> {
     Ok(())
 }
 
+fn run_check_update() -> Result<(), String> {
+    let updater = kasumi_platform::default_updater();
+    let rel = updater
+        .fetch_latest_release(VERSION)
+        .map_err(|err| format!("アップデートの確認に失敗しました: {err}"))?;
+    if kasumi_core::is_newer_version(VERSION, &rel.version) {
+        println!(
+            "新しいバージョン v{} が利用可能です: {} (kasumi --update で更新できます)",
+            rel.version, rel.html_url
+        );
+    } else {
+        println!("Kasumi v{VERSION} は最新バージョンです。");
+    }
+    Ok(())
+}
+
+fn run_self_update() -> Result<(), String> {
+    let updater = kasumi_platform::default_updater();
+    let rel = updater
+        .fetch_latest_release(VERSION)
+        .map_err(|err| format!("アップデートの確認に失敗しました: {err}"))?;
+    if !kasumi_core::is_newer_version(VERSION, &rel.version) {
+        println!("Kasumi v{VERSION} は既に最新バージョンです。");
+        return Ok(());
+    }
+    let current_exe = std::env::current_exe()
+        .map_err(|err| format!("現在の実行ファイルパスの取得に失敗しました: {err}"))?;
+    println!("Kasumi v{} をダウンロード・検証しています...", rel.version);
+    updater
+        .download_and_spawn_update(&rel, &current_exe)
+        .map_err(|err| format!("アップデートの適用に失敗しました: {err}"))?;
+    println!("アップデートを開始しました。");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     kasumi_platform::attach_parent_console();
+    kasumi_platform::cleanup_old_executable();
     let cli = match parse_args(std::env::args_os()) {
         Ok(c) => c,
         Err(e) => { eprintln!("エラー: {e}"); return ExitCode::FAILURE; }
@@ -184,6 +224,8 @@ fn main() -> ExitCode {
         Mode::Ui => kasumi_ui::run_ui_with_options(cli.config_path, cli.ui_hidden).map_err(|e| format!("UI 実行エラー: {e}")),
         Mode::EnableAutostart => run_enable_autostart(),
         Mode::DisableAutostart => run_disable_autostart(),
+        Mode::CheckUpdate => run_check_update(),
+        Mode::Update => run_self_update(),
         Mode::Version | Mode::Help => unreachable!(),
     };
     match res {
@@ -220,8 +262,11 @@ mod tests {
     fn parses_autostart_meta_and_rejects_errors() {
         assert_eq!(parse_args(os_args(&["kasumi", "--enable-autostart"])).unwrap().mode, Mode::EnableAutostart);
         assert_eq!(parse_args(os_args(&["kasumi", "--disable-autostart"])).unwrap().mode, Mode::DisableAutostart);
+        assert_eq!(parse_args(os_args(&["kasumi", "--check-update"])).unwrap().mode, Mode::CheckUpdate);
+        assert_eq!(parse_args(os_args(&["kasumi", "--update"])).unwrap().mode, Mode::Update);
         assert_eq!(parse_args(os_args(&["kasumi", "-V"])).unwrap().mode, Mode::Version);
         assert_eq!(parse_args(os_args(&["kasumi", "-h"])).unwrap().mode, Mode::Help);
+        assert!(parse_args(os_args(&["kasumi", "--check-update", "--update"])).unwrap_err().contains("複数指定"));
         assert!(parse_args(os_args(&["kasumi", "--daemon", "--ui"])).unwrap_err().contains("複数指定"));
         assert!(parse_args(os_args(&["kasumi", "--show", "--hidden"])).is_err());
         assert!(parse_args(os_args(&["kasumi", "--config"])).is_err());

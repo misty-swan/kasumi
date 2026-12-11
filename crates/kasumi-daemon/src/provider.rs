@@ -635,6 +635,8 @@ pub enum SystemCommand {
     ReloadConfig,
     RebuildIndex,
     ToggleAutostart,
+    CheckUpdate,
+    ApplyUpdate,
     Quit,
 }
 
@@ -647,7 +649,42 @@ struct SystemCommandDef {
     plain_keywords: &'static [&'static str],
 }
 
+const APPLY_UPDATE_PREFIX_KEYWORDS: &[&str] = &[
+    "update",
+    "apply update",
+    "upgrade",
+    "アップデート",
+    "更新",
+    "再起動",
+    "あっぷでーと",
+    "こうしん",
+];
+
+const APPLY_UPDATE_PLAIN_KEYWORDS: &[&str] = &["update", "アップデート", "更新"];
+
 const SYSTEM_COMMANDS: &[SystemCommandDef] = &[
+    SystemCommandDef {
+        id: "system:check_update",
+        title: "Kasumi: アップデートを確認",
+        subtitle: "GitHub Releases の最新バージョンを確認します",
+        action_label: "アップデートを確認",
+        prefix_keywords: &[
+            "check update",
+            "update",
+            "アップデート",
+            "アップデートを確認",
+            "更新",
+            "あっぷでーと",
+            "こうしん",
+        ],
+        plain_keywords: &[
+            "アップデートを確認",
+            "アップデート確認",
+            "check update",
+            "kasumi update",
+            "kasumi アップデート",
+        ],
+    },
     SystemCommandDef {
         id: "system:open_config",
         title: "Kasumi: 設定ファイルを開く (config.toml)",
@@ -710,11 +747,53 @@ const SYSTEM_COMMANDS: &[SystemCommandDef] = &[
 pub struct SystemProvider {
     cmd_tx: mpsc::Sender<SystemCommand>,
     launcher: Arc<dyn AppLauncher>,
+    available_update: Arc<RwLock<Option<kasumi_core::ReleaseInfo>>>,
 }
 
 impl SystemProvider {
     pub fn new(cmd_tx: mpsc::Sender<SystemCommand>, launcher: Arc<dyn AppLauncher>) -> Self {
-        Self { cmd_tx, launcher }
+        Self::with_available_update(cmd_tx, launcher, Arc::new(RwLock::new(None)))
+    }
+
+    pub fn with_available_update(
+        cmd_tx: mpsc::Sender<SystemCommand>,
+        launcher: Arc<dyn AppLauncher>,
+        available_update: Arc<RwLock<Option<kasumi_core::ReleaseInfo>>>,
+    ) -> Self {
+        Self {
+            cmd_tx,
+            launcher,
+            available_update,
+        }
+    }
+
+    pub fn set_available_update(&self, release: Option<kasumi_core::ReleaseInfo>) {
+        let mut guard = self
+            .available_update
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = release;
+    }
+
+    fn build_apply_update_item(rel: &kasumi_core::ReleaseInfo, score: u32) -> SearchItem {
+        SearchItem {
+            id: "system:apply_update".to_string(),
+            provider_id: "system".to_string(),
+            title: format!("Kasumi: v{} にアップデートして再起動", rel.version),
+            subtitle: Some("SHA-256 検証付きでダウンロード・自動更新します".to_string()),
+            icon: None,
+            score,
+            actions: vec![
+                Action {
+                    id: "apply".to_string(),
+                    label: "更新して再起動".to_string(),
+                },
+                Action {
+                    id: "open_notes".to_string(),
+                    label: "リリースノートを開く".to_string(),
+                },
+            ],
+        }
     }
 
     fn build_item(def: &SystemCommandDef, score: u32) -> SearchItem {
@@ -761,29 +840,58 @@ impl Provider for SystemProvider {
                 }];
             }
 
+            let available = self
+                .available_update
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+
             if sub.is_empty() {
-                return SYSTEM_COMMANDS
-                    .iter()
-                    .map(|def| Self::build_item(def, u32::MAX - 30))
-                    .collect();
+                let mut out = Vec::with_capacity(SYSTEM_COMMANDS.len() + 1);
+                if let Some(ref rel) = available {
+                    out.push(Self::build_apply_update_item(rel, u32::MAX - 20));
+                }
+                out.extend(
+                    SYSTEM_COMMANDS
+                        .iter()
+                        .map(|def| Self::build_item(def, u32::MAX - 30)),
+                );
+                return out;
             }
 
             let key = normalize_query_key(sub);
             let romaji = romaji_to_hiragana(&key);
-            return SYSTEM_COMMANDS
-                .iter()
-                .filter(|def| {
-                    let title_norm = normalize_query_key(def.title);
-                    title_norm.contains(&key)
-                        || romaji.as_ref().is_some_and(|r| title_norm.contains(r))
-                        || def.prefix_keywords.iter().any(|kw| {
-                            let kw_norm = normalize_query_key(kw);
-                            kw_norm.contains(&key)
-                                || romaji.as_ref().is_some_and(|r| kw_norm.contains(r))
-                        })
-                })
-                .map(|def| Self::build_item(def, u32::MAX - 30))
-                .collect();
+            let mut out = Vec::new();
+            if let Some(ref rel) = available {
+                let apply_item = Self::build_apply_update_item(rel, u32::MAX - 20);
+                let title_norm = normalize_query_key(&apply_item.title);
+                let matched = title_norm.contains(&key)
+                    || romaji.as_ref().is_some_and(|r| title_norm.contains(r))
+                    || APPLY_UPDATE_PREFIX_KEYWORDS.iter().any(|kw| {
+                        let kw_norm = normalize_query_key(kw);
+                        kw_norm.contains(&key)
+                            || romaji.as_ref().is_some_and(|r| kw_norm.contains(r))
+                    });
+                if matched {
+                    out.push(apply_item);
+                }
+            }
+            out.extend(
+                SYSTEM_COMMANDS
+                    .iter()
+                    .filter(|def| {
+                        let title_norm = normalize_query_key(def.title);
+                        title_norm.contains(&key)
+                            || romaji.as_ref().is_some_and(|r| title_norm.contains(r))
+                            || def.prefix_keywords.iter().any(|kw| {
+                                let kw_norm = normalize_query_key(kw);
+                                kw_norm.contains(&key)
+                                    || romaji.as_ref().is_some_and(|r| kw_norm.contains(r))
+                            })
+                    })
+                    .map(|def| Self::build_item(def, u32::MAX - 30)),
+            );
+            return out;
         }
 
         let key = normalize_query_key(trimmed);
@@ -791,21 +899,44 @@ impl Provider for SystemProvider {
             return Vec::new();
         }
         let romaji = romaji_to_hiragana(&key);
+        let available = self
+            .available_update
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
-        SYSTEM_COMMANDS
-            .iter()
-            .filter(|def| {
-                def.plain_keywords.iter().any(|kw| {
-                    let kw_norm = normalize_query_key(kw);
-                    key.contains(&kw_norm)
-                        || (key.chars().count() >= 3 && kw_norm.contains(&key))
-                        || romaji.as_ref().is_some_and(|r| {
-                            r.contains(&kw_norm) || (r.chars().count() >= 3 && kw_norm.contains(r))
-                        })
+        let mut out = Vec::new();
+        if let Some(ref rel) = available {
+            let matched = APPLY_UPDATE_PLAIN_KEYWORDS.iter().any(|kw| {
+                let kw_norm = normalize_query_key(kw);
+                key.contains(&kw_norm)
+                    || (key.chars().count() >= 3 && kw_norm.contains(&key))
+                    || romaji.as_ref().is_some_and(|r| {
+                        r.contains(&kw_norm) || (r.chars().count() >= 3 && kw_norm.contains(r))
+                    })
+            });
+            if matched {
+                out.push(Self::build_apply_update_item(rel, 220));
+            }
+        }
+
+        out.extend(
+            SYSTEM_COMMANDS
+                .iter()
+                .filter(|def| {
+                    def.plain_keywords.iter().any(|kw| {
+                        let kw_norm = normalize_query_key(kw);
+                        key.contains(&kw_norm)
+                            || (key.chars().count() >= 3 && kw_norm.contains(&key))
+                            || romaji.as_ref().is_some_and(|r| {
+                                r.contains(&kw_norm)
+                                    || (r.chars().count() >= 3 && kw_norm.contains(r))
+                            })
+                    })
                 })
-            })
-            .map(|def| Self::build_item(def, 140))
-            .collect()
+                .map(|def| Self::build_item(def, 140)),
+        );
+        out
     }
 
     fn execute(&self, item_id: &str, action_id: &str) -> Result<ExecuteOutcome, CoreError> {
@@ -821,11 +952,6 @@ impl Provider for SystemProvider {
         if !item_id.starts_with("system:") {
             return Err(CoreError::NotFound(format!("not a system item: {item_id}")));
         }
-        if !matches!(action_id, "run" | ACTION_LAUNCH) {
-            return Err(CoreError::InvalidAction(format!(
-                "unsupported action '{action_id}' for provider 'system'"
-            )));
-        }
 
         let send_cmd = |cmd: SystemCommand| -> Result<ExecuteOutcome, CoreError> {
             self.cmd_tx
@@ -834,6 +960,36 @@ impl Provider for SystemProvider {
             Ok(ExecuteOutcome::CloseWindow)
         };
 
+        if item_id == "system:apply_update" {
+            return match action_id {
+                "apply" | "run" | ACTION_LAUNCH => send_cmd(SystemCommand::ApplyUpdate),
+                "open_notes" => {
+                    let url = self
+                        .available_update
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|r| r.html_url.clone())
+                        .ok_or_else(|| {
+                            CoreError::NotFound("利用可能なアップデート情報がありません".to_string())
+                        })?;
+                    self.launcher
+                        .open_url_or_path(&url)
+                        .map_err(|e| CoreError::Other(format!("リリースノートを開けませんでした: {e}")))?;
+                    Ok(ExecuteOutcome::CloseWindow)
+                }
+                _ => Err(CoreError::InvalidAction(format!(
+                    "unsupported action '{action_id}' for provider 'system'"
+                ))),
+            };
+        }
+
+        if !matches!(action_id, "run" | ACTION_LAUNCH) {
+            return Err(CoreError::InvalidAction(format!(
+                "unsupported action '{action_id}' for provider 'system'"
+            )));
+        }
+
         let is_confirmed_sleep = query
             .trim()
             .strip_prefix('>')
@@ -841,6 +997,7 @@ impl Provider for SystemProvider {
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("confirm:sleep"));
 
         match item_id {
+            "system:check_update" => send_cmd(SystemCommand::CheckUpdate),
             "system:open_config" => send_cmd(SystemCommand::OpenConfig),
             "system:reload_config" => send_cmd(SystemCommand::ReloadConfig),
             "system:rebuild_index" => send_cmd(SystemCommand::RebuildIndex),
@@ -1016,5 +1173,64 @@ mod tests {
         sys.execute_with_query("system:reload_config", "run", ">reload")
             .unwrap();
         assert_eq!(sys_rx.try_recv().ok(), Some(SystemCommand::ReloadConfig));
+    }
+
+    #[test]
+    fn system_provider_check_and_apply_update_commands() {
+        let launcher = Arc::new(MockLauncher::default());
+        let (sys_tx, mut sys_rx) = mpsc::channel(8);
+        let available = Arc::new(RwLock::new(None));
+        let sys = SystemProvider::with_available_update(sys_tx, launcher.clone(), available.clone());
+
+        // Without available update: `> update` shows check_update, not apply_update
+        let items = sys.search("> update", &SearchContext::default());
+        assert!(items.iter().any(|i| i.id == "system:check_update"));
+        assert!(!items.iter().any(|i| i.id == "system:apply_update"));
+
+        assert_eq!(
+            sys.execute("system:check_update", "run").unwrap(),
+            ExecuteOutcome::CloseWindow
+        );
+        assert_eq!(sys_rx.try_recv().ok(), Some(SystemCommand::CheckUpdate));
+
+        // With available update: top of `>` palette and matches "update" / "アップデート" / "更新"
+        *available.write().unwrap() = Some(kasumi_core::ReleaseInfo {
+            version: "0.3.0".to_string(),
+            tag_name: "v0.3.0".to_string(),
+            html_url: "https://github.com/misty-swan/kasumi/releases/tag/v0.3.0".to_string(),
+            installer_url: None,
+            portable_zip_url: None,
+            checksums_url: None,
+        });
+
+        let root_palette = sys.search(">", &SearchContext::default());
+        assert_eq!(root_palette[0].id, "system:apply_update");
+        assert_eq!(
+            root_palette[0].title,
+            "Kasumi: v0.3.0 にアップデートして再起動"
+        );
+        assert_eq!(root_palette[0].actions.len(), 2);
+        assert_eq!(root_palette[0].actions[0].id, "apply");
+        assert_eq!(root_palette[0].actions[1].id, "open_notes");
+
+        for q in ["> update", "update", "アップデート", "更新"] {
+            let found = sys.search(q, &SearchContext::default());
+            assert_eq!(found[0].id, "system:apply_update", "query={q}");
+        }
+
+        assert_eq!(
+            sys.execute("system:apply_update", "apply").unwrap(),
+            ExecuteOutcome::CloseWindow
+        );
+        assert_eq!(sys_rx.try_recv().ok(), Some(SystemCommand::ApplyUpdate));
+
+        assert_eq!(
+            sys.execute("system:apply_update", "open_notes").unwrap(),
+            ExecuteOutcome::CloseWindow
+        );
+        assert_eq!(
+            launcher.opened_urls.lock().unwrap().as_slice(),
+            &["https://github.com/misty-swan/kasumi/releases/tag/v0.3.0".to_string()]
+        );
     }
 }

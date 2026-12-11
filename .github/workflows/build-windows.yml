@@ -103,8 +103,40 @@ jobs:
         with:
           name: kasumi-windows-x86_64
 
-      - name: Generate SHA256 checksums
-        run: sha256sum kasumi-setup-x86_64.exe kasumi-windows-x86_64.zip > SHA256SUMS.txt
+      - name: Generate SHA256 checksums and Scoop manifest
+        run: |
+          sha256sum kasumi-setup-x86_64.exe kasumi-windows-x86_64.zip > SHA256SUMS.txt
+          VERSION="${GITHUB_REF_NAME#v}"
+          ZIP_SHA="$(sha256sum kasumi-windows-x86_64.zip | awk '{print $1}')"
+          jq -n \
+            --arg ver "$VERSION" \
+            --arg tag "$GITHUB_REF_NAME" \
+            --arg hash "$ZIP_SHA" \
+            '{
+              version: $ver,
+              description: "Lightweight, keyboard-first application launcher for Windows written in Rust",
+              homepage: "https://github.com/misty-swan/kasumi",
+              license: "MIT",
+              architecture: {
+                "64bit": {
+                  url: ("https://github.com/misty-swan/kasumi/releases/download/" + $tag + "/kasumi-windows-x86_64.zip"),
+                  hash: $hash
+                }
+              },
+              bin: "kasumi.exe",
+              shortcuts: [["kasumi.exe", "Kasumi"]],
+              checkver: "github",
+              autoupdate: {
+                architecture: {
+                  "64bit": {
+                    url: "https://github.com/misty-swan/kasumi/releases/download/v$version/kasumi-windows-x86_64.zip"
+                  }
+                },
+                hash: {
+                  url: "$baseurl/SHA256SUMS.txt"
+                }
+              }
+            }' > kasumi.json
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -114,3 +146,4 @@ jobs:
             kasumi-setup-x86_64.exe
             kasumi-windows-x86_64.zip
             SHA256SUMS.txt
+            kasumi.json

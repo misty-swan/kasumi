@@ -40,6 +40,7 @@ const IDM_REBUILD_INDEX: usize = 1004;
 const IDM_RELOAD_CONFIG: usize = 1005;
 const IDM_TOGGLE_AUTOSTART: usize = 1006;
 const IDM_VERSION_INFO: usize = 1007;
+const IDM_CHECK_OR_APPLY_UPDATE: usize = 1008;
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("KasumiTrayMessageWindow");
 
@@ -471,6 +472,15 @@ unsafe fn show_context_menu(
         w!("Windows 起動時に自動起動"),
     );
 
+    let update_label = format_update_menu_label(menu_state.available_update.as_deref());
+    let update_wide = to_wide_null(&update_label);
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        IDM_CHECK_OR_APPLY_UPDATE,
+        PCWSTR(update_wide.as_ptr()),
+    );
+
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
     let ver = if menu_state.version.is_empty() {
@@ -506,8 +516,22 @@ unsafe fn show_context_menu(
         IDM_CONFIG => on_action(TrayAction::OpenConfig),
         IDM_RELOAD_CONFIG => on_action(TrayAction::ReloadConfig),
         IDM_TOGGLE_AUTOSTART => on_action(TrayAction::ToggleAutostart),
+        IDM_CHECK_OR_APPLY_UPDATE => on_action(TrayAction::CheckOrApplyUpdate),
         IDM_EXIT => on_action(TrayAction::Exit),
         _ => {}
+    }
+}
+
+fn format_update_menu_label(available_update: Option<&str>) -> String {
+    match available_update {
+        Some(ver) => {
+            let clean = ver
+                .strip_prefix('v')
+                .or_else(|| ver.strip_prefix('V'))
+                .unwrap_or(ver);
+            format!("v{clean} にアップデート")
+        }
+        None => "アップデートを確認".to_string(),
     }
 }
 
@@ -661,5 +685,9 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_tooltip(&conflict), "Kasumi (ホットキー競合: Alt+Space)");
+
+        assert_eq!(format_update_menu_label(None), "アップデートを確認");
+        assert_eq!(format_update_menu_label(Some("0.3.0")), "v0.3.0 にアップデート");
+        assert_eq!(format_update_menu_label(Some("v0.3.0")), "v0.3.0 にアップデート");
     }
 }

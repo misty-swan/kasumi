@@ -7,7 +7,7 @@ pub mod ui_manager;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use kasumi_core::config::{
@@ -18,11 +18,12 @@ use kasumi_core::db::Database;
 use kasumi_core::error::CoreError;
 use kasumi_core::ipc::{ipc_endpoint, read_frame, write_frame, DaemonToUi, UiToDaemon};
 use kasumi_core::model::Provider;
+use kasumi_core::updater::{is_newer_version, ReleaseInfo};
 use kasumi_platform::{
     default_autostart_manager, default_hotkey_listener, default_icon_extractor, default_launcher,
-    default_scanner, default_tray_icon, default_window_helper, should_exclude_entry, AppLauncher,
-    AppScanner, AutostartManager, FileWatcher, HotkeyHandle, HotkeyListener, HotkeySpec,
-    PlatformError, TrayAction, TrayHandle, TrayMenuState,
+    default_scanner, default_tray_icon, default_updater, default_window_helper,
+    should_exclude_entry, AppLauncher, AppScanner, AutostartManager, FileWatcher, HotkeyHandle,
+    HotkeyListener, HotkeySpec, PlatformError, TrayAction, TrayHandle, TrayMenuState, Updater,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -34,6 +35,8 @@ use crate::ui_manager::UiManager;
 const RESCAN_DEBOUNCE: Duration = Duration::from_millis(750);
 const MAX_RESCAN_DEBOUNCE: Duration = Duration::from_secs(3);
 const CONFIG_WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
+const INITIAL_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(15);
+const PERIODIC_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// デーモン起動時のオプション。
 #[derive(Clone, Debug, Default)]
@@ -114,6 +117,8 @@ struct SharedDaemonState {
     hotkey_conflict: bool,
     autostart_enabled: bool,
     is_scanning: bool,
+    available_update: Option<String>,
+    last_notified_update_version: Option<String>,
     tray_handle: Option<Box<dyn TrayHandle>>,
     app_watcher: Option<FileWatcher>,
 }
@@ -127,6 +132,7 @@ impl SharedDaemonState {
                 autostart_enabled: self.autostart_enabled,
                 is_scanning: self.is_scanning,
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                available_update: self.available_update.clone(),
             });
         }
     }
@@ -276,10 +282,14 @@ pub async fn run_daemon_with_options(
     let window_helper = default_window_helper();
     let hotkey_listener = default_hotkey_listener();
     let tray_icon = default_tray_icon();
+    let updater = default_updater();
 
     let (rescan_tx, mut rescan_rx) = mpsc::channel::<()>(1);
     let (sys_cmd_tx, mut sys_cmd_rx) = mpsc::channel::<SystemCommand>(16);
     let web_fallback_flag = Arc::new(AtomicBool::new(config.web_fallback));
+    let check_updates_enabled = Arc::new(AtomicBool::new(config.check_updates));
+    let available_update: Arc<RwLock<Option<ReleaseInfo>>> = Arc::new(RwLock::new(None));
+    let update_in_progress = Arc::new(AtomicBool::new(false));
 
     let app_provider = Arc::new(AppProvider::new(
         initial_apps,
@@ -297,9 +307,10 @@ pub async fn run_daemon_with_options(
         Arc::clone(&launcher),
         Arc::clone(&web_fallback_flag),
     ));
-    let system_provider = Arc::new(SystemProvider::new(
+    let system_provider = Arc::new(SystemProvider::with_available_update(
         sys_cmd_tx.clone(),
         Arc::clone(&launcher),
+        Arc::clone(&available_update),
     ));
 
     let icon_cache = Arc::new(IconCacheManager::new(
@@ -381,6 +392,8 @@ pub async fn run_daemon_with_options(
         hotkey_conflict,
         autostart_enabled,
         is_scanning: false,
+        available_update: None,
+        last_notified_update_version: None,
         tray_handle,
         app_watcher,
     }));
@@ -529,6 +542,48 @@ pub async fn run_daemon_with_options(
         })
     };
 
+    let update_check_task = {
+        let updater = Arc::clone(&updater);
+        let check_updates_enabled = Arc::clone(&check_updates_enabled);
+        let available_update = Arc::clone(&available_update);
+        let shared = Arc::clone(&shared_state);
+        let mut shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(INITIAL_UPDATE_CHECK_DELAY) => {}
+            }
+
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                if check_updates_enabled.load(Ordering::Relaxed) {
+                    perform_background_update_check(
+                        &updater,
+                        env!("CARGO_PKG_VERSION"),
+                        &available_update,
+                        &shared,
+                    )
+                    .await;
+                }
+
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(PERIODIC_UPDATE_CHECK_INTERVAL) => {}
+                }
+            }
+        })
+    };
+
     let control_task = {
         let ctx = ControlContext {
             config_path: resolved_config_path.clone(),
@@ -537,6 +592,10 @@ pub async fn run_daemon_with_options(
             ipc_server: Arc::clone(&ipc_server),
             app_provider: Arc::clone(&app_provider),
             web_fallback_flag: Arc::clone(&web_fallback_flag),
+            check_updates_enabled: Arc::clone(&check_updates_enabled),
+            available_update: Arc::clone(&available_update),
+            update_in_progress: Arc::clone(&update_in_progress),
+            updater: Arc::clone(&updater),
             scanner: Arc::clone(&scanner),
             launcher: Arc::clone(&launcher),
             hotkey_listener: Arc::clone(&hotkey_listener),
@@ -569,15 +628,26 @@ pub async fn run_daemon_with_options(
                         }
                     }
                     Some(sys_cmd) = sys_cmd_rx.recv() => {
-                        let mapped = match sys_cmd {
-                            SystemCommand::OpenConfig => TrayAction::OpenConfig,
-                            SystemCommand::ReloadConfig => TrayAction::ReloadConfig,
-                            SystemCommand::RebuildIndex => TrayAction::RebuildIndex,
-                            SystemCommand::ToggleAutostart => TrayAction::ToggleAutostart,
-                            SystemCommand::Quit => TrayAction::Exit,
-                        };
-                        if handle_tray_action(&ctx, mapped).await {
-                            break;
+                        match sys_cmd {
+                            SystemCommand::CheckUpdate => {
+                                spawn_manual_update_check(&ctx);
+                            }
+                            SystemCommand::ApplyUpdate => {
+                                spawn_apply_update(&ctx);
+                            }
+                            other => {
+                                let mapped = match other {
+                                    SystemCommand::OpenConfig => TrayAction::OpenConfig,
+                                    SystemCommand::ReloadConfig => TrayAction::ReloadConfig,
+                                    SystemCommand::RebuildIndex => TrayAction::RebuildIndex,
+                                    SystemCommand::ToggleAutostart => TrayAction::ToggleAutostart,
+                                    SystemCommand::Quit => TrayAction::Exit,
+                                    SystemCommand::CheckUpdate | SystemCommand::ApplyUpdate => unreachable!(),
+                                };
+                                if handle_tray_action(&ctx, mapped).await {
+                                    break;
+                                }
+                            }
                         }
                     }
                     Some(()) = cfg_watch_rx.recv() => {
@@ -634,6 +704,7 @@ pub async fn run_daemon_with_options(
 
     let _ = rescan_task.await;
     let _ = hotkey_task.await;
+    let _ = update_check_task.await;
     let _ = control_task.await;
 
     if let Some(err) = ipc_error {
@@ -651,6 +722,10 @@ struct ControlContext {
     ipc_server: Arc<IpcServer>,
     app_provider: Arc<AppProvider>,
     web_fallback_flag: Arc<AtomicBool>,
+    check_updates_enabled: Arc<AtomicBool>,
+    available_update: Arc<RwLock<Option<ReleaseInfo>>>,
+    update_in_progress: Arc<AtomicBool>,
+    updater: Arc<dyn Updater>,
     scanner: Arc<dyn AppScanner>,
     launcher: Arc<dyn AppLauncher>,
     hotkey_listener: Arc<dyn HotkeyListener>,
@@ -694,6 +769,19 @@ async fn handle_tray_action(ctx: &ControlContext, action: TrayAction) -> bool {
         }
         TrayAction::ToggleAutostart => {
             toggle_autostart(ctx);
+            false
+        }
+        TrayAction::CheckOrApplyUpdate => {
+            let has_update = ctx
+                .available_update
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            if has_update {
+                spawn_apply_update(ctx);
+            } else {
+                spawn_manual_update_check(ctx);
+            }
             false
         }
         TrayAction::Exit => {
@@ -862,6 +950,8 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) {
     ctx.app_provider.update_search_config(&new_config);
     ctx.web_fallback_flag
         .store(new_config.web_fallback, Ordering::Relaxed);
+    ctx.check_updates_enabled
+        .store(new_config.check_updates, Ordering::Relaxed);
     ctx.ipc_server.set_max_results(new_config.max_results);
 
     if new_config.ui_idle_timeout_secs != old_config.ui_idle_timeout_secs
@@ -991,5 +1081,409 @@ async fn rescan_and_sync(
                 tracing::warn!(error = %join_err, "icon cache sync task panicked");
             }
         }
+    }
+}
+
+fn spawn_manual_update_check(ctx: &ControlContext) {
+    let updater = Arc::clone(&ctx.updater);
+    let available_update = Arc::clone(&ctx.available_update);
+    let shared = Arc::clone(&ctx.shared);
+    tokio::spawn(async move {
+        perform_manual_update_check(
+            &updater,
+            env!("CARGO_PKG_VERSION"),
+            &available_update,
+            &shared,
+        )
+        .await;
+    });
+}
+
+fn spawn_apply_update(ctx: &ControlContext) {
+    let maybe_rel = ctx
+        .available_update
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(rel) = maybe_rel else {
+        spawn_manual_update_check(ctx);
+        return;
+    };
+
+    let updater = Arc::clone(&ctx.updater);
+    let launcher = Arc::clone(&ctx.launcher);
+    let update_in_progress = Arc::clone(&ctx.update_in_progress);
+    let shared = Arc::clone(&ctx.shared);
+    let shutdown_tx = ctx.shutdown_tx.clone();
+    tokio::spawn(async move {
+        let current_exe_res = std::env::current_exe();
+        perform_apply_update(
+            &updater,
+            &launcher,
+            rel,
+            current_exe_res,
+            &update_in_progress,
+            &shared,
+            &shutdown_tx,
+        )
+        .await;
+    });
+}
+
+async fn perform_background_update_check(
+    updater: &Arc<dyn Updater>,
+    current_ver: &str,
+    available_update: &Arc<RwLock<Option<ReleaseInfo>>>,
+    shared: &Arc<Mutex<SharedDaemonState>>,
+) {
+    let updater = Arc::clone(updater);
+    let ver_owned = current_ver.to_string();
+    let res = tokio::task::spawn_blocking(move || updater.fetch_latest_release(&ver_owned)).await;
+
+    match res {
+        Ok(Ok(rel)) => {
+            if is_newer_version(current_ver, &rel.version) {
+                *available_update.write().unwrap_or_else(|e| e.into_inner()) = Some(rel.clone());
+                let should_notify = {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.available_update = Some(rel.version.clone());
+                    let notify = guard.last_notified_update_version.as_deref()
+                        != Some(rel.version.as_str());
+                    if notify {
+                        guard.last_notified_update_version = Some(rel.version.clone());
+                    }
+                    guard.sync_tray();
+                    notify
+                };
+                if should_notify {
+                    notify_tray(
+                        shared,
+                        "Kasumi アップデート",
+                        &format!(
+                            "新しいバージョン v{} が公開されています。トレイメニューまたは > update から更新できます。",
+                            rel.version
+                        ),
+                        false,
+                    );
+                }
+            } else {
+                *available_update.write().unwrap_or_else(|e| e.into_inner()) = None;
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.available_update.take().is_some() {
+                    guard.sync_tray();
+                }
+            }
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "background update check failed");
+        }
+        Err(join_err) => {
+            tracing::debug!(error = %join_err, "background update check task panicked");
+        }
+    }
+}
+
+async fn perform_manual_update_check(
+    updater: &Arc<dyn Updater>,
+    current_ver: &str,
+    available_update: &Arc<RwLock<Option<ReleaseInfo>>>,
+    shared: &Arc<Mutex<SharedDaemonState>>,
+) {
+    let updater = Arc::clone(updater);
+    let ver_owned = current_ver.to_string();
+    let res = tokio::task::spawn_blocking(move || updater.fetch_latest_release(&ver_owned)).await;
+
+    match res {
+        Ok(Ok(rel)) => {
+            if is_newer_version(current_ver, &rel.version) {
+                *available_update.write().unwrap_or_else(|e| e.into_inner()) = Some(rel.clone());
+                {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.available_update = Some(rel.version.clone());
+                    guard.last_notified_update_version = Some(rel.version.clone());
+                    guard.sync_tray();
+                }
+                notify_tray(
+                    shared,
+                    "Kasumi アップデート",
+                    &format!(
+                        "新しいバージョン v{} が公開されています。トレイメニューまたは > update から更新できます。",
+                        rel.version
+                    ),
+                    false,
+                );
+            } else {
+                *available_update.write().unwrap_or_else(|e| e.into_inner()) = None;
+                {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.available_update = None;
+                    guard.sync_tray();
+                }
+                notify_tray(
+                    shared,
+                    "Kasumi は最新です",
+                    &format!("現在のバージョン (v{current_ver}) は最新です。"),
+                    false,
+                );
+            }
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "manual update check failed");
+            notify_tray(
+                shared,
+                "Kasumi アップデート確認失敗",
+                &format!("アップデートの確認に失敗しました: {err}"),
+                true,
+            );
+        }
+        Err(join_err) => {
+            tracing::warn!(error = %join_err, "manual update check task panicked");
+            notify_tray(
+                shared,
+                "Kasumi アップデート確認失敗",
+                &format!("アップデートの確認に失敗しました: {join_err}"),
+                true,
+            );
+        }
+    }
+}
+
+async fn perform_apply_update(
+    updater: &Arc<dyn Updater>,
+    launcher: &Arc<dyn AppLauncher>,
+    rel: ReleaseInfo,
+    current_exe_res: std::io::Result<PathBuf>,
+    update_in_progress: &Arc<AtomicBool>,
+    shared: &Arc<Mutex<SharedDaemonState>>,
+    shutdown_tx: &watch::Sender<bool>,
+) {
+    if update_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        tracing::info!("update apply already in progress; skipping duplicate request");
+        return;
+    }
+
+    notify_tray(
+        shared,
+        "Kasumi アップデート",
+        "アップデートをダウンロード・検証しています...",
+        false,
+    );
+
+    let current_exe = match current_exe_res {
+        Ok(path) => path,
+        Err(err) => {
+            update_in_progress.store(false, Ordering::Release);
+            tracing::warn!(error = %err, "failed to resolve current_exe for self-update");
+            notify_tray(
+                shared,
+                "Kasumi アップデート失敗",
+                &format!("自動更新に失敗したためリリースページを開きます: {err}"),
+                true,
+            );
+            let _ = launcher.open_url_or_path(&rel.html_url);
+            return;
+        }
+    };
+
+    let updater = Arc::clone(updater);
+    let rel_for_blocking = rel.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        updater.download_and_spawn_update(&rel_for_blocking, &current_exe)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => {
+            tracing::info!(version = %rel.version, "update spawned; shutting down current daemon");
+            let _ = shutdown_tx.send(true);
+        }
+        Ok(Err(err)) => {
+            update_in_progress.store(false, Ordering::Release);
+            tracing::warn!(error = %err, "self-update failed; opening release page as fallback");
+            notify_tray(
+                shared,
+                "Kasumi アップデート失敗",
+                &format!("自動更新に失敗したためリリースページを開きます: {err}"),
+                true,
+            );
+            let _ = launcher.open_url_or_path(&rel.html_url);
+        }
+        Err(join_err) => {
+            update_in_progress.store(false, Ordering::Release);
+            tracing::warn!(error = %join_err, "self-update task panicked; opening release page");
+            notify_tray(
+                shared,
+                "Kasumi アップデート失敗",
+                &format!("自動更新に失敗したためリリースページを開きます: {join_err}"),
+                true,
+            );
+            let _ = launcher.open_url_or_path(&rel.html_url);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kasumi_core::model::AppEntry;
+
+    #[derive(Default)]
+    struct MockTrayState {
+        states: Mutex<Vec<TrayMenuState>>,
+        notifications: Mutex<Vec<(String, String, bool)>>,
+    }
+
+    struct MockTrayHandle(Arc<MockTrayState>);
+    impl TrayHandle for MockTrayHandle {
+        fn stop(&self) {}
+        fn update_state(&self, state: TrayMenuState) {
+            self.0.states.lock().unwrap().push(state);
+        }
+        fn notify(&self, title: &str, body: &str, is_warning: bool) {
+            self.0
+                .notifications
+                .lock()
+                .unwrap()
+                .push((title.to_string(), body.to_string(), is_warning));
+        }
+    }
+
+    struct MockUpdater {
+        fetch_res: Mutex<Result<ReleaseInfo, String>>,
+        apply_res: Mutex<Result<(), String>>,
+    }
+
+    impl Updater for MockUpdater {
+        fn fetch_latest_release(&self, _current_version: &str) -> Result<ReleaseInfo, PlatformError> {
+            self.fetch_res
+                .lock()
+                .unwrap()
+                .clone()
+                .map_err(PlatformError::Os)
+        }
+        fn download_and_spawn_update(
+            &self,
+            _release: &ReleaseInfo,
+            _current_exe: &Path,
+        ) -> Result<(), PlatformError> {
+            self.apply_res
+                .lock()
+                .unwrap()
+                .clone()
+                .map_err(PlatformError::Os)
+        }
+    }
+
+    #[derive(Default)]
+    struct MockLauncher {
+        opened_urls: Mutex<Vec<String>>,
+    }
+
+    impl AppLauncher for MockLauncher {
+        fn launch(&self, _entry: &AppEntry, _elevated: bool) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn open_install_dir(&self, _entry: &AppEntry) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError> {
+            self.opened_urls.lock().unwrap().push(target.to_string());
+            Ok(())
+        }
+    }
+
+    fn make_shared(tray: Arc<MockTrayState>) -> Arc<Mutex<SharedDaemonState>> {
+        Arc::new(Mutex::new(SharedDaemonState {
+            config: Config::default(),
+            last_config_raw: None,
+            hotkey_handle: None,
+            hotkey_label: "Alt+Space".to_string(),
+            hotkey_conflict: false,
+            autostart_enabled: false,
+            is_scanning: false,
+            available_update: None,
+            last_notified_update_version: None,
+            tray_handle: Some(Box::new(MockTrayHandle(tray))),
+            app_watcher: None,
+        }))
+    }
+
+    fn sample_release(ver: &str) -> ReleaseInfo {
+        ReleaseInfo {
+            version: ver.to_string(),
+            tag_name: format!("v{ver}"),
+            html_url: format!("https://github.com/misty-swan/kasumi/releases/tag/v{ver}"),
+            installer_url: None,
+            portable_zip_url: None,
+            checksums_url: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn background_and_manual_update_checks_and_apply_lifecycle() {
+        let tray = Arc::new(MockTrayState::default());
+        let shared = make_shared(Arc::clone(&tray));
+        let available = Arc::new(RwLock::new(None));
+        let mock_updater = Arc::new(MockUpdater {
+            fetch_res: Mutex::new(Err("offline".into())),
+            apply_res: Mutex::new(Err("hash mismatch".into())),
+        });
+        let updater_dyn: Arc<dyn Updater> = mock_updater.clone();
+
+        perform_background_update_check(&updater_dyn, "0.2.0", &available, &shared).await;
+        assert!(tray.notifications.lock().unwrap().is_empty());
+
+        *mock_updater.fetch_res.lock().unwrap() = Ok(sample_release("0.3.0"));
+        perform_background_update_check(&updater_dyn, "0.2.0", &available, &shared).await;
+        perform_background_update_check(&updater_dyn, "0.2.0", &available, &shared).await;
+        assert_eq!(tray.notifications.lock().unwrap().len(), 1);
+        assert_eq!(
+            tray.states.lock().unwrap().last().unwrap().available_update.as_deref(),
+            Some("0.3.0")
+        );
+
+        *mock_updater.fetch_res.lock().unwrap() = Ok(sample_release("0.2.0"));
+        perform_manual_update_check(&updater_dyn, "0.2.0", &available, &shared).await;
+        assert!(available.read().unwrap().is_none());
+        assert_eq!(
+            tray.notifications.lock().unwrap().last().unwrap().0,
+            "Kasumi は最新です"
+        );
+
+        let launcher = Arc::new(MockLauncher::default());
+        let launcher_dyn: Arc<dyn AppLauncher> = launcher.clone();
+        let in_progress = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let rel = sample_release("0.3.0");
+
+        perform_apply_update(
+            &updater_dyn,
+            &launcher_dyn,
+            rel.clone(),
+            Ok(PathBuf::from("/tmp/kasumi.exe")),
+            &in_progress,
+            &shared,
+            &shutdown_tx,
+        )
+        .await;
+        assert!(!in_progress.load(Ordering::Acquire));
+        assert!(!*shutdown_rx.borrow());
+        assert_eq!(launcher.opened_urls.lock().unwrap().len(), 1);
+
+        *mock_updater.apply_res.lock().unwrap() = Ok(());
+        perform_apply_update(
+            &updater_dyn,
+            &launcher_dyn,
+            rel,
+            Ok(PathBuf::from("/tmp/kasumi.exe")),
+            &in_progress,
+            &shared,
+            &shutdown_tx,
+        )
+        .await;
+        assert!(*shutdown_rx.borrow());
     }
 }

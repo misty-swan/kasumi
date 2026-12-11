@@ -1,0 +1,30 @@
+{
+    "version": "0.2.0",
+    "description": "Lightweight, keyboard-first application launcher for Windows written in Rust",
+    "homepage": "https://github.com/misty-swan/kasumi",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/misty-swan/kasumi/releases/download/v0.2.0/kasumi-windows-x86_64.zip",
+            "hash": "a9162fab69e0b8fa46ff4d23c56a06b9df03c60b2bc6b53168e66417a4f6c1b3"
+        }
+    },
+    "bin": "kasumi.exe",
+    "shortcuts": [
+        [
+            "kasumi.exe",
+            "Kasumi"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/misty-swan/kasumi/releases/download/v$version/kasumi-windows-x86_64.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}

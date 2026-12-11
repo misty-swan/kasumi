@@ -12,7 +12,7 @@ use raw_window_handle::RawWindowHandle;
 use crate::error::PlatformError;
 use crate::traits::{
     AppLauncher, AppScanner, AutostartManager, HotkeyHandle, HotkeyListener, HotkeySpec,
-    IconExtractor, TrayAction, TrayHandle, TrayIcon, WindowHelper,
+    IconExtractor, TrayAction, TrayHandle, TrayIcon, Updater, WindowHelper,
 };
 
 /// Safe stub application scanner for Linux / Unix development environments.
@@ -242,5 +242,36 @@ impl TrayIcon for UnixStubTrayIcon {
         Ok(Box::new(UnixStubTrayHandle {
             stopped: AtomicBool::new(false),
         }))
+    }
+}
+
+/// Safe stub updater for Linux / Unix development environments.
+#[derive(Debug, Default)]
+pub struct UnixStubUpdater;
+
+impl UnixStubUpdater {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Updater for UnixStubUpdater {
+    fn fetch_latest_release(
+        &self,
+        _current_version: &str,
+    ) -> Result<kasumi_core::ReleaseInfo, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "UnixStubUpdater::fetch_latest_release is a development stub".to_string(),
+        ))
+    }
+
+    fn download_and_spawn_update(
+        &self,
+        _release: &kasumi_core::ReleaseInfo,
+        _current_exe: &Path,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "UnixStubUpdater::download_and_spawn_update is a development stub".to_string(),
+        ))
     }
 }

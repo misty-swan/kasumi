@@ -20,9 +20,9 @@ use std::sync::Arc;
 
 pub use error::PlatformError;
 pub use traits::{
-    should_exclude_entry, AppLauncher, AppScanner, AutostartManager, FileWatcher, HotkeyHandle,
-    HotkeyListener, HotkeySpec, IconExtractor, TrayAction, TrayHandle, TrayIcon, TrayMenuState,
-    WindowHelper,
+    cleanup_old_executable, should_exclude_entry, AppLauncher, AppScanner, AutostartManager,
+    FileWatcher, HotkeyHandle, HotkeyListener, HotkeySpec, IconExtractor, TrayAction, TrayHandle,
+    TrayIcon, TrayMenuState, Updater, WindowHelper,
 };
 
 /// Returns the default [`AppScanner`] for the current operating system.
@@ -173,5 +173,21 @@ pub fn try_acquire_single_instance(
     {
         let _ = name;
         Ok(Some(SingleInstanceGuard))
+    }
+}
+
+/// Returns the default [`Updater`] for the current operating system.
+pub fn default_updater() -> Arc<dyn Updater> {
+    #[cfg(windows)]
+    {
+        Arc::new(windows::WindowsUpdater::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(macos::MacosUpdater::new())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Arc::new(unix_stub::UnixStubUpdater::new())
     }
 }

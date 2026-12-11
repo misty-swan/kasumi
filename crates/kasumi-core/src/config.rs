@@ -15,6 +15,10 @@ pub const DEFAULT_MAX_RESULTS: usize = 10;
 /// Upper bound for `max_results` to keep UI layout and rendering bounded.
 pub const MAX_ALLOWED_RESULTS: usize = 100;
 
+fn default_true() -> bool {
+    true
+}
+
 /// User configuration loaded from `config.toml`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
@@ -27,6 +31,8 @@ pub struct Config {
     pub aliases: BTreeMap<String, String>,
     pub max_results: usize,
     pub autostart: bool,
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
     pub reset_ime_on_show: bool,
     pub web_fallback: bool,
     pub monitor_policy: MonitorPolicy,
@@ -43,6 +49,7 @@ impl Default for Config {
             aliases: BTreeMap::new(),
             max_results: DEFAULT_MAX_RESULTS,
             autostart: false,
+            check_updates: true,
             reset_ime_on_show: true,
             web_fallback: true,
             monitor_policy: MonitorPolicy::Cursor,
@@ -191,6 +198,8 @@ ui_idle_timeout_secs = 300
 max_results = 10
 # Windows ログオン時に自動起動するかどうか
 autostart = {initial_autostart}
+# 起動時に新しいバージョンを自動確認するかどうか
+check_updates = true
 # 表示時に IME を半角英数へリセットするかどうか
 reset_ime_on_show = true
 # 一致がない場合に Web 検索候補を表示するかどうか
@@ -322,6 +331,10 @@ mod tests {
         assert!(cfg.excluded_apps.is_empty());
         assert_eq!(cfg.max_results, 10);
         assert!(!cfg.autostart);
+        assert!(cfg.check_updates);
+
+        let rendered = render_default_config_template(false);
+        assert!(rendered.contains("check_updates = true"));
     }
 
     #[test]
@@ -331,11 +344,15 @@ mod tests {
         assert_eq!(cfg.ui_idle_timeout_secs, 300);
         assert_eq!(cfg.max_results, 10);
         assert!(!cfg.autostart);
+        assert!(cfg.check_updates);
         assert!(cfg.reset_ime_on_show);
         assert!(cfg.web_fallback);
         assert_eq!(cfg.monitor_policy, MonitorPolicy::Cursor);
         assert!(cfg.pinned_apps.is_empty());
         assert!(cfg.aliases.is_empty());
+
+        let disabled: Config = toml::from_str("check_updates = false").unwrap();
+        assert!(!disabled.check_updates);
     }
 
     #[test]
