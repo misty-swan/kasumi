@@ -17,3 +17,9 @@ pub use scanner::WindowsAppScanner;
 pub use tray::WindowsTrayIcon;
 pub use updater::WindowsUpdater;
 pub use window::WindowsWindowHelper;
+
+pub use process::harden_process_security;
+
+pub use process::wait_for_process_exit;
+
+pub use process::create_restricted_named_pipe_raw;

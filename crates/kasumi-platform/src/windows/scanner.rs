@@ -113,6 +113,11 @@ impl AppScanner for WindowsAppScanner {
             }
         }
 
+        for scoop_dir in discover_scoop_shims_dirs() {
+            if !dirs.contains(&scoop_dir) {
+                dirs.push(scoop_dir);
+            }
+        }
         dirs
     }
 
@@ -133,6 +138,7 @@ impl AppScanner for WindowsAppScanner {
         let mut seen_custom = HashSet::new();
         for dir in winget_links_dir()
             .into_iter()
+            .chain(discover_scoop_shims_dirs())
             .chain(extra_dirs.iter().cloned())
         {
             if dir.is_dir() && seen_custom.insert(normalize_path_key(&dir)) {
@@ -145,7 +151,17 @@ impl AppScanner for WindowsAppScanner {
             tracing::warn!("failed to enumerate FOLDERID_AppsFolder: {err}");
         }
 
-        Ok(dedup.into_entries())
+        let mut entries = dedup.into_entries();
+        let mut seen_ids: HashSet<String> = entries.iter().map(|e| e.id.clone()).collect();
+        for item in builtin_ms_settings_entries(now_unix)
+            .into_iter()
+            .chain(enumerate_control_panel_entries(now_unix))
+        {
+            if seen_ids.insert(item.id.clone()) {
+                entries.push(item);
+            }
+        }
+        Ok(entries)
     }
 }
 
@@ -999,4 +1015,148 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_ne!(entries[0].id, entries[1].id);
     }
+}
+
+struct BuiltinSettingsItem {
+    id_slug: &'static str,
+    uri: &'static str,
+    name: &'static str,
+    alt_names: &'static [&'static str],
+}
+
+const BUILTIN_MS_SETTINGS: &[BuiltinSettingsItem] = &[
+    BuiltinSettingsItem { id_slug: "display", uri: "ms-settings:display", name: "ディスプレイ設定", alt_names: &["Display Settings", "解像度", "マルチモニター", "拡大縮小", "DPI", "明るさ"] },
+    BuiltinSettingsItem { id_slug: "sound", uri: "ms-settings:sound", name: "サウンド設定", alt_names: &["Sound Settings", "音量", "スピーカー", "マイク", "オーディオ"] },
+    BuiltinSettingsItem { id_slug: "notifications", uri: "ms-settings:notifications", name: "通知とアクション", alt_names: &["Notifications", "集中モード", "おやすみモード"] },
+    BuiltinSettingsItem { id_slug: "powersleep", uri: "ms-settings:powersleep", name: "電源とバッテリー", alt_names: &["Power & Battery", "スリープ", "省電力", "電源モード"] },
+    BuiltinSettingsItem { id_slug: "storagesense", uri: "ms-settings:storagesense", name: "ストレージ設定", alt_names: &["Storage Settings", "空き容量", "ディスク容量", "ストレージセンサー"] },
+    BuiltinSettingsItem { id_slug: "multitasking", uri: "ms-settings:multitasking", name: "マルチタスク設定", alt_names: &["Multitasking", "スナップウィンドウ", "仮想デスクトップ"] },
+    BuiltinSettingsItem { id_slug: "bluetooth", uri: "ms-settings:bluetooth", name: "Bluetooth とデバイス", alt_names: &["Bluetooth & Devices", "ペアリング", "イヤホン", "ワイヤレス"] },
+    BuiltinSettingsItem { id_slug: "printers", uri: "ms-settings:printers", name: "プリンターとスキャナー", alt_names: &["Printers & Scanners", "印刷"] },
+    BuiltinSettingsItem { id_slug: "mousetouchpad", uri: "ms-settings:mousetouchpad", name: "マウス設定", alt_names: &["Mouse Settings", "カーソル速度", "ホイール"] },
+    BuiltinSettingsItem { id_slug: "devices-touchpad", uri: "ms-settings:devices-touchpad", name: "タッチパッド設定", alt_names: &["Touchpad Settings", "ジェスチャー"] },
+    BuiltinSettingsItem { id_slug: "typing", uri: "ms-settings:typing", name: "キーボードと入力設定", alt_names: &["Typing & Keyboard", "IME", "日本語入力"] },
+    BuiltinSettingsItem { id_slug: "network-status", uri: "ms-settings:network-status", name: "ネットワークとインターネット", alt_names: &["Network & Internet", "接続状態", "IPアドレス"] },
+    BuiltinSettingsItem { id_slug: "network-wifi", uri: "ms-settings:network-wifi", name: "Wi-Fi 設定", alt_names: &["WiFi Settings", "無線LAN"] },
+    BuiltinSettingsItem { id_slug: "network-ethernet", uri: "ms-settings:network-ethernet", name: "イーサネット設定", alt_names: &["Ethernet Settings", "有線LAN"] },
+    BuiltinSettingsItem { id_slug: "network-vpn", uri: "ms-settings:network-vpn", name: "VPN 設定", alt_names: &["VPN Settings"] },
+    BuiltinSettingsItem { id_slug: "network-proxy", uri: "ms-settings:network-proxy", name: "プロキシ設定", alt_names: &["Proxy Settings"] },
+    BuiltinSettingsItem { id_slug: "personalization", uri: "ms-settings:personalization", name: "個人用設定（背景・テーマ）", alt_names: &["Personalization", "壁紙", "テーマ"] },
+    BuiltinSettingsItem { id_slug: "colors", uri: "ms-settings:colors", name: "色とダークモード設定", alt_names: &["Colors & Dark Mode", "ライトモード", "アクセントカラー"] },
+    BuiltinSettingsItem { id_slug: "taskbar", uri: "ms-settings:taskbar", name: "タスクバー設定", alt_names: &["Taskbar Settings", "システムトレイ"] },
+    BuiltinSettingsItem { id_slug: "appsfeatures", uri: "ms-settings:appsfeatures", name: "インストールされているアプリ", alt_names: &["Installed Apps", "Apps & Features", "アンインストール", "アプリと機能"] },
+    BuiltinSettingsItem { id_slug: "startupapps", uri: "ms-settings:startupapps", name: "スタートアップ アプリ", alt_names: &["Startup Apps", "自動起動"] },
+    BuiltinSettingsItem { id_slug: "defaultapps", uri: "ms-settings:defaultapps", name: "既定のアプリ", alt_names: &["Default Apps", "関連付け", "既定のブラウザ"] },
+    BuiltinSettingsItem { id_slug: "dateandtime", uri: "ms-settings:dateandtime", name: "日付と時刻", alt_names: &["Date & Time", "タイムゾーン", "時計同期"] },
+    BuiltinSettingsItem { id_slug: "regionlanguage", uri: "ms-settings:regionlanguage", name: "言語と地域", alt_names: &["Language & Region", "表示言語"] },
+    BuiltinSettingsItem { id_slug: "developers", uri: "ms-settings:developers", name: "開発者向け設定", alt_names: &["For Developers", "開発者モード"] },
+    BuiltinSettingsItem { id_slug: "windowsupdate", uri: "ms-settings:windowsupdate", name: "Windows Update", alt_names: &["更新プログラムの確認", "アップデート"] },
+];
+
+fn builtin_ms_settings_entries(now_unix: i64) -> Vec<kasumi_core::AppEntry> {
+    BUILTIN_MS_SETTINGS
+        .iter()
+        .map(|item| kasumi_core::AppEntry {
+            id: format!("settings:{}", item.id_slug),
+            name: item.name.to_string(),
+            alt_names: item.alt_names.iter().map(|s| (*s).to_string()).collect(),
+            exec_path: Some(std::path::PathBuf::from(item.uri)),
+            launch_args: None,
+            working_dir: None,
+            aumid: None,
+            icon_hash: None,
+            source: kasumi_core::AppSource::StoreApp,
+            updated_at: now_unix,
+            shortcut_path: None,
+        })
+        .collect()
+}
+
+fn discover_scoop_shims_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(scoop) = std::env::var("SCOOP") {
+        let p = std::path::PathBuf::from(scoop).join("shims");
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    } else if let Ok(profile) = std::env::var("USERPROFILE") {
+        let p = std::path::PathBuf::from(profile).join("scoop").join("shims");
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
+    if let Ok(global) = std::env::var("SCOOP_GLOBAL") {
+        let p = std::path::PathBuf::from(global).join("shims");
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    } else if let Ok(prog_data) = std::env::var("ProgramData") {
+        let p = std::path::PathBuf::from(prog_data).join("scoop").join("shims");
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+fn enumerate_control_panel_entries(now_unix: i64) -> Vec<kasumi_core::AppEntry> {
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_ControlPanelFolder, IEnumShellItems, IShellItem,
+        KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(folder): windows::core::Result<IShellItem> =
+            SHGetKnownFolderItem(&FOLDERID_ControlPanelFolder, KF_FLAG_DEFAULT, None)
+        else {
+            return out;
+        };
+        let Ok(enum_items): windows::core::Result<IEnumShellItems> =
+            folder.BindToHandler(None, &BHID_EnumItems)
+        else {
+            return out;
+        };
+        let mut items: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        while enum_items.Next(&mut items, Some(&mut fetched)).is_ok() && fetched == 1 {
+            let Some(item) = items[0].take() else {
+                continue;
+            };
+            let Ok(disp_pwstr) = item.GetDisplayName(SIGDN_NORMALDISPLAY) else {
+                continue;
+            };
+            let name = disp_pwstr.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(disp_pwstr.0.cast()));
+            if name.trim().is_empty() {
+                continue;
+            }
+            let Ok(parse_pwstr) = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) else {
+                continue;
+            };
+            let parsing_path = parse_pwstr.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(parse_pwstr.0.cast()));
+            if parsing_path.trim().is_empty() {
+                continue;
+            }
+            let shell_target = if parsing_path.starts_with("::") {
+                format!("shell:{parsing_path}")
+            } else {
+                format!("shell:ControlPanelFolder\\{}", parsing_path.trim_start_matches('\\'))
+            };
+            out.push(kasumi_core::AppEntry {
+                id: format!("cpl:{}", name.to_lowercase()),
+                name,
+                alt_names: vec!["Control Panel".to_string(), "コントロールパネル".to_string()],
+                exec_path: Some(std::path::PathBuf::from("explorer.exe")),
+                launch_args: Some(shell_target),
+                working_dir: None,
+                aumid: None,
+                icon_hash: None,
+                source: kasumi_core::AppSource::StartMenu,
+                updated_at: now_unix,
+                shortcut_path: None,
+            });
+        }
+    }
+    out
 }

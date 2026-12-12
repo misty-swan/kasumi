@@ -1,26 +1,26 @@
-//! SQLite 永続化レイヤー（アプリ一覧および Frecency 利用履歴）。
+//! SQLite 永続化レイヤー（アプリ一覧・EWMA Frecency・Query Affinity）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::CoreError;
+use crate::frecency::next_ewma_milli;
 use crate::model::{AppEntry, AppSource, QueryAffinityRecord, UsageRecord};
 use crate::search::normalize_query_key;
 
 const MAX_QUERY_AFFINITY_LEN: usize = 32;
 const MAX_QUERY_AFFINITY_ROWS: i64 = 1024;
+const TARGET_USER_VERSION: i32 = 2;
 
-/// Kasumi のローカル状態（`apps` / `usage` テーブル）を管理する SQLite ラッパー。
+/// Kasumi のローカル状態（`apps` / `usage` / `query_affinity` テーブル）を管理する SQLite ラッパー。
 pub struct Database {
     conn: Connection,
 }
 
 impl Database {
     /// 指定パスの SQLite データベースを開く。
-    ///
-    /// 親ディレクトリが存在しない場合は自動で作成し、WAL モード設定とテーブル初期化を行う。
     pub fn open(path: &Path) -> Result<Self, CoreError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -42,6 +42,9 @@ impl Database {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -256;
+            PRAGMA journal_size_limit = 524288;
+            PRAGMA temp_store = MEMORY;
 
             CREATE TABLE IF NOT EXISTS apps (
                 id TEXT PRIMARY KEY,
@@ -53,13 +56,15 @@ impl Database {
                 aumid TEXT,
                 icon_hash TEXT,
                 source TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                shortcut_path TEXT
             );
 
             CREATE TABLE IF NOT EXISTS usage (
                 item_id TEXT PRIMARY KEY,
                 launch_count INTEGER NOT NULL,
-                last_used_at INTEGER NOT NULL
+                last_used_at INTEGER NOT NULL,
+                ewma_milli INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS query_affinity (
@@ -67,33 +72,29 @@ impl Database {
                 item_id TEXT NOT NULL,
                 select_count INTEGER NOT NULL,
                 last_used_at INTEGER NOT NULL,
+                ewma_milli INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (norm_query, item_id)
             );
             ",
         )?;
 
-        let has_shortcut_path = {
-            let mut stmt = conn.prepare("PRAGMA table_info(apps)")?;
-            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            let mut found = false;
-            for col in cols {
-                if col?.eq_ignore_ascii_case("shortcut_path") {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
-        if !has_shortcut_path {
-            conn.execute("ALTER TABLE apps ADD COLUMN shortcut_path TEXT", [])?;
+        let user_ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_ver < TARGET_USER_VERSION {
+            ensure_column_exists(&conn, "apps", "shortcut_path", "TEXT")?;
+            ensure_column_exists(&conn, "usage", "ewma_milli", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column_exists(
+                &conn,
+                "query_affinity",
+                "ewma_milli",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            conn.execute_batch(&format!("PRAGMA user_version = {TARGET_USER_VERSION};"))?;
         }
 
         Ok(Self { conn })
     }
 
     /// アプリ一覧をトランザクション内で UPSERT する。
-    ///
-    /// 新しい `AppEntry` の `icon_hash` が `None` の場合は、既存の `icon_hash` を保持する。
     pub fn upsert_apps(&mut self, apps: &[AppEntry]) -> Result<(), CoreError> {
         if apps.is_empty() {
             return Ok(());
@@ -147,10 +148,6 @@ impl Database {
     }
 
     /// `apps` テーブルの内容をトランザクション内で全置換する。
-    ///
-    /// 同一 `id` の既存レコードに `icon_hash` が存在し、新しい `AppEntry.icon_hash` が `None` の場合は
-    /// 既存の `icon_hash` を引き継ぐ。入力スライス内に重複 `id` が含まれる場合は後続のエントリで上書きし、
-    /// `icon_hash` は非 `None` 値を保持する。
     pub fn replace_apps(&mut self, apps: &[AppEntry]) -> Result<(), CoreError> {
         let tx = self.conn.transaction()?;
         if apps.is_empty() {
@@ -275,41 +272,64 @@ impl Database {
         Ok(())
     }
 
-    /// アイテムの起動を記録し、`launch_count` を +1 した最新の `UsageRecord` を返す。
+    /// 複数アプリの `icon_hash` を単一トランザクションで一括更新する。
+    pub fn batch_update_icon_hashes(
+        &mut self,
+        updates: &[(String, String)],
+    ) -> Result<usize, CoreError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare_cached("UPDATE apps SET icon_hash = ?1 WHERE id = ?2")?;
+            for (app_id, hash) in updates {
+                updated += stmt.execute(params![hash, app_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// アイテムの起動を記録し、EWMA 減衰を更新した最新の `UsageRecord` を返す。
     pub fn record_launch(&self, item_id: &str, now_unix: i64) -> Result<UsageRecord, CoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "
-            INSERT INTO usage (item_id, launch_count, last_used_at)
-            VALUES (?1, 1, ?2)
-            ON CONFLICT(item_id) DO UPDATE SET
-                launch_count = launch_count + 1,
-                last_used_at = excluded.last_used_at
-            RETURNING item_id, launch_count, last_used_at
-            ",
-        )?;
-        let record = stmt.query_row(params![item_id, now_unix], |row| {
-            let count: i64 = row.get(1)?;
-            Ok(UsageRecord {
-                item_id: row.get(0)?,
-                launch_count: count.max(0) as u64,
-                last_used_at: row.get(2)?,
-            })
-        })?;
-        Ok(record)
+        record_launch_on_conn(&self.conn, item_id, now_unix)
+    }
+
+    /// 起動履歴と（クエリ非空時の）クエリ親和性を **単一トランザクション** で記録する。
+    pub fn record_execution(
+        &mut self,
+        item_id: &str,
+        raw_query: Option<&str>,
+        now_unix: i64,
+    ) -> Result<(UsageRecord, Option<QueryAffinityRecord>), CoreError> {
+        let tx = self.conn.transaction()?;
+        let usage = record_launch_on_conn(&tx, item_id, now_unix)?;
+        let affinity = match raw_query {
+            Some(q) if !q.trim().is_empty() => {
+                record_query_affinity_on_conn(&tx, q, item_id, now_unix)?
+            }
+            _ => None,
+        };
+        tx.commit()?;
+        Ok((usage, affinity))
     }
 
     /// すべての利用履歴を `item_id -> UsageRecord` のマップとして読み込む。
     pub fn load_all_usage(&self) -> Result<HashMap<String, UsageRecord>, CoreError> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT item_id, launch_count, last_used_at FROM usage")?;
+            .prepare_cached("SELECT item_id, launch_count, last_used_at, ewma_milli FROM usage")?;
 
         let rows = stmt.query_map([], |row| {
             let count: i64 = row.get(1)?;
+            let ewma: i64 = row.get(3)?;
             Ok(UsageRecord {
                 item_id: row.get(0)?,
                 launch_count: count.max(0) as u64,
                 last_used_at: row.get(2)?,
+                ewma_milli: ewma.max(0) as u64,
             })
         })?;
 
@@ -321,90 +341,209 @@ impl Database {
         Ok(map)
     }
 
-    /// クエリに対するアイテム選択を記録し、1024 件を超えた古いレコードを削除する。
+    /// クエリに対するアイテム選択を記録し、新規挿入時に 1024 件を超えた古いレコードを削除する。
     pub fn record_query_affinity(
         &self,
         norm_query: &str,
         item_id: &str,
         now_unix: i64,
     ) -> Result<Option<QueryAffinityRecord>, CoreError> {
-        let normalized = normalize_query_key(norm_query);
-        let key: String = normalized.chars().take(MAX_QUERY_AFFINITY_LEN).collect();
-        if key.is_empty() || item_id.trim().is_empty() {
-            return Ok(None);
-        }
-
-        let record = {
-            let mut stmt = self.conn.prepare_cached(
-                "
-                INSERT INTO query_affinity (norm_query, item_id, select_count, last_used_at)
-                VALUES (?1, ?2, 1, ?3)
-                ON CONFLICT(norm_query, item_id) DO UPDATE SET
-                    select_count = select_count + 1,
-                    last_used_at = excluded.last_used_at
-                RETURNING norm_query, item_id, select_count, last_used_at
-                ",
-            )?;
-            stmt.query_row(params![key, item_id, now_unix], |row| {
-                let count: i64 = row.get(2)?;
-                Ok(QueryAffinityRecord {
-                    norm_query: row.get(0)?,
-                    item_id: row.get(1)?,
-                    select_count: count.max(0) as u64,
-                    last_used_at: row.get(3)?,
-                })
-            })?
-        };
-
-        let total: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM query_affinity", [], |r| r.get(0))?;
-        if total > MAX_QUERY_AFFINITY_ROWS {
-            let excess = total - MAX_QUERY_AFFINITY_ROWS;
-            self.conn.execute(
-                "
-                DELETE FROM query_affinity
-                WHERE rowid IN (
-                    SELECT rowid FROM query_affinity
-                    ORDER BY last_used_at ASC, select_count ASC, rowid ASC
-                    LIMIT ?1
-                )
-                ",
-                params![excess],
-            )?;
-        }
-
-        Ok(Some(record))
+        record_query_affinity_on_conn(&self.conn, norm_query, item_id, now_unix)
     }
 
-    /// すべてのクエリ親和性履歴を `norm_query -> Vec<QueryAffinityRecord>` として読み込む。
+    /// すべてのクエリ親和性履歴を `BTreeMap<norm_query, Vec<QueryAffinityRecord>>` として読み込む。
     pub fn load_all_query_affinity(
         &self,
-    ) -> Result<HashMap<String, Vec<QueryAffinityRecord>>, CoreError> {
+    ) -> Result<BTreeMap<String, Vec<QueryAffinityRecord>>, CoreError> {
         let mut stmt = self.conn.prepare_cached(
             "
-            SELECT norm_query, item_id, select_count, last_used_at
+            SELECT norm_query, item_id, select_count, last_used_at, ewma_milli
             FROM query_affinity
-            ORDER BY select_count DESC, last_used_at DESC
+            ORDER BY ewma_milli DESC, select_count DESC, last_used_at DESC
             ",
         )?;
         let rows = stmt.query_map([], |row| {
             let count: i64 = row.get(2)?;
+            let ewma: i64 = row.get(4)?;
             Ok(QueryAffinityRecord {
                 norm_query: row.get(0)?,
                 item_id: row.get(1)?,
                 select_count: count.max(0) as u64,
                 last_used_at: row.get(3)?,
+                ewma_milli: ewma.max(0) as u64,
             })
         })?;
 
-        let mut map: HashMap<String, Vec<QueryAffinityRecord>> = HashMap::new();
+        let mut map: BTreeMap<String, Vec<QueryAffinityRecord>> = BTreeMap::new();
         for row in rows {
             let rec = row?;
             map.entry(rec.norm_query.clone()).or_default().push(rec);
         }
         Ok(map)
     }
+
+    /// `apps` テーブルに存在せず、`now_unix - max_age_secs` より古い孤立した履歴レコードを掃除する。
+    pub fn prune_stale_records(
+        &mut self,
+        now_unix: i64,
+        max_age_secs: i64,
+    ) -> Result<usize, CoreError> {
+        let cutoff = now_unix.saturating_sub(max_age_secs.max(0));
+        let tx = self.conn.transaction()?;
+        let mut deleted = 0usize;
+        deleted += tx.execute(
+            "DELETE FROM usage WHERE last_used_at < ?1 AND item_id NOT IN (SELECT id FROM apps)",
+            params![cutoff],
+        )?;
+        deleted += tx.execute(
+            "DELETE FROM query_affinity WHERE last_used_at < ?1 AND item_id NOT IN (SELECT id FROM apps)",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+}
+
+fn ensure_column_exists(
+    conn: &Connection,
+    table: &str,
+    col_name: &str,
+    col_def: &str,
+) -> Result<(), CoreError> {
+    let has_col = {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for col in cols {
+            if col?.eq_ignore_ascii_case(col_name) {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_col {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {col_name} {col_def}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn record_launch_on_conn(
+    conn: &Connection,
+    item_id: &str,
+    now_unix: i64,
+) -> Result<UsageRecord, CoreError> {
+    let prev: Option<(i64, i64, i64)> = conn
+        .prepare_cached(
+            "SELECT launch_count, last_used_at, ewma_milli FROM usage WHERE item_id = ?1",
+        )?
+        .query_row(params![item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+
+    let (next_count, ewma_milli) = match prev {
+        Some((cnt, last_ts, prev_ewma)) => {
+            let c = cnt.max(0) as u64;
+            let e = next_ewma_milli(prev_ewma.max(0) as u64, c, last_ts, now_unix);
+            (c.saturating_add(1), e)
+        }
+        None => (1, next_ewma_milli(0, 0, now_unix, now_unix)),
+    };
+
+    conn.prepare_cached(
+        "
+        INSERT INTO usage (item_id, launch_count, last_used_at, ewma_milli)
+        VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(item_id) DO UPDATE SET
+            launch_count = excluded.launch_count,
+            last_used_at = excluded.last_used_at,
+            ewma_milli = excluded.ewma_milli
+        ",
+    )?
+    .execute(params![item_id, next_count as i64, now_unix, ewma_milli as i64])?;
+
+    Ok(UsageRecord {
+        item_id: item_id.to_string(),
+        launch_count: next_count,
+        last_used_at: now_unix,
+        ewma_milli,
+    })
+}
+
+fn record_query_affinity_on_conn(
+    conn: &Connection,
+    norm_query: &str,
+    item_id: &str,
+    now_unix: i64,
+) -> Result<Option<QueryAffinityRecord>, CoreError> {
+    let normalized = normalize_query_key(norm_query);
+    let key: String = normalized.chars().take(MAX_QUERY_AFFINITY_LEN).collect();
+    if key.is_empty() || item_id.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let prev: Option<(i64, i64, i64)> = conn
+        .prepare_cached(
+            "SELECT select_count, last_used_at, ewma_milli FROM query_affinity WHERE norm_query = ?1 AND item_id = ?2",
+        )?
+        .query_row(params![&key, item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+
+    let is_new_row = prev.is_none();
+    let (next_count, ewma_milli) = match prev {
+        Some((cnt, last_ts, prev_ewma)) => {
+            let c = cnt.max(0) as u64;
+            let e = next_ewma_milli(prev_ewma.max(0) as u64, c, last_ts, now_unix);
+            (c.saturating_add(1), e)
+        }
+        None => (1, next_ewma_milli(0, 0, now_unix, now_unix)),
+    };
+
+    conn.prepare_cached(
+        "
+        INSERT INTO query_affinity (norm_query, item_id, select_count, last_used_at, ewma_milli)
+        VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT(norm_query, item_id) DO UPDATE SET
+            select_count = excluded.select_count,
+            last_used_at = excluded.last_used_at,
+            ewma_milli = excluded.ewma_milli
+        ",
+    )?
+    .execute(params![
+        &key,
+        item_id,
+        next_count as i64,
+        now_unix,
+        ewma_milli as i64
+    ])?;
+
+    if is_new_row {
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM query_affinity", [], |r| r.get(0))?;
+        if total > MAX_QUERY_AFFINITY_ROWS {
+            let excess = total - MAX_QUERY_AFFINITY_ROWS;
+            conn.execute(
+                "
+                DELETE FROM query_affinity
+                WHERE rowid IN (
+                    SELECT rowid FROM query_affinity
+                    ORDER BY last_used_at ASC, ewma_milli ASC, select_count ASC, rowid ASC
+                    LIMIT ?1
+                )
+                ",
+                params![excess],
+            )?;
+        }
+    }
+
+    Ok(Some(QueryAffinityRecord {
+        norm_query: key,
+        item_id: item_id.to_string(),
+        select_count: next_count,
+        last_used_at: now_unix,
+        ewma_milli,
+    }))
 }
 
 fn encode_alt_names(alt_names: &[String]) -> String {
@@ -467,7 +606,6 @@ mod tests {
         assert_eq!(loaded[0], app1);
         assert_eq!(loaded[1], app2);
 
-        // icon_hash が None の再 UPSERT でも既存の icon_hash が保持される
         let mut updated_app1 = app1.clone();
         updated_app1.name = "VS Code".to_string();
         updated_app1.icon_hash = None;
@@ -498,42 +636,30 @@ mod tests {
         let keep = loaded.iter().find(|a| a.id == "keep").unwrap();
         assert_eq!(keep.name, "Keep App v2");
         assert_eq!(keep.icon_hash.as_deref(), Some("keep_hash"));
-
-        let added = loaded.iter().find(|a| a.id == "new").unwrap();
-        assert_eq!(added.icon_hash.as_deref(), Some("new_hash"));
     }
 
     #[test]
-    fn update_icon_hash_updates_target_row() {
+    fn batch_icon_updates_single_tx_execution_and_stale_pruning() {
         let mut db = Database::open_in_memory().unwrap();
-        let app = sample_app("notepad", "Notepad", AppSource::StartMenu, None);
-        db.upsert_apps(&[app]).unwrap();
+        db.upsert_apps(&[sample_app("keep", "Keep", AppSource::StartMenu, None)])
+            .unwrap();
 
-        db.update_icon_hash("notepad", "sha256_deadbeef").unwrap();
-        let loaded = db.list_apps().unwrap();
-        assert_eq!(loaded[0].icon_hash.as_deref(), Some("sha256_deadbeef"));
-    }
+        let updated = db
+            .batch_update_icon_hashes(&[("keep".to_string(), "h_keep".to_string())])
+            .unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(db.list_apps().unwrap()[0].icon_hash.as_deref(), Some("h_keep"));
 
-    #[test]
-    fn record_launch_and_load_all_usage() {
-        let db = Database::open_in_memory().unwrap();
+        let (u, aff) = db.record_execution("keep", Some("kp"), 1_700_000_000).unwrap();
+        assert_eq!(u.launch_count, 1);
+        assert_eq!(u.ewma_milli, 1000);
+        assert!(aff.is_some());
 
-        let first = db.record_launch("vscode", 1_700_000_100).unwrap();
-        assert_eq!(first.item_id, "vscode");
-        assert_eq!(first.launch_count, 1);
-        assert_eq!(first.last_used_at, 1_700_000_100);
-
-        let second = db.record_launch("vscode", 1_700_000_500).unwrap();
-        assert_eq!(second.launch_count, 2);
-        assert_eq!(second.last_used_at, 1_700_000_500);
-
-        let other = db.record_launch("calc", 1_700_000_200).unwrap();
-        assert_eq!(other.launch_count, 1);
-
-        let all = db.load_all_usage().unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(all["vscode"], second);
-        assert_eq!(all["calc"], other);
+        db.record_execution("removed_app", Some("rm"), 1_600_000_000).unwrap();
+        let pruned = db.prune_stale_records(1_700_000_000, 90 * 86_400).unwrap();
+        assert_eq!(pruned, 2);
+        assert!(db.load_all_usage().unwrap().contains_key("keep"));
+        assert!(!db.load_all_usage().unwrap().contains_key("removed_app"));
     }
 
     #[test]

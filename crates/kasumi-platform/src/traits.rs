@@ -194,6 +194,26 @@ pub trait AppLauncher: Send + Sync {
             "sleep_system is not supported on this platform".to_string(),
         ))
     }
+
+    /// Initiates an OS system restart.
+    fn restart_system(&self) -> Result<(), crate::error::PlatformError> {
+        Err(crate::error::PlatformError::Unsupported("restart_system".to_string()))
+    }
+
+    /// Initiates an OS system shutdown.
+    fn shutdown_system(&self) -> Result<(), crate::error::PlatformError> {
+        Err(crate::error::PlatformError::Unsupported("shutdown_system".to_string()))
+    }
+
+    /// Signs out the current interactive Windows session.
+    fn sign_out(&self) -> Result<(), crate::error::PlatformError> {
+        Err(crate::error::PlatformError::Unsupported("sign_out".to_string()))
+    }
+
+    /// Empties the Windows Recycle Bin without blocking UI progress dialogs.
+    fn empty_recycle_bin(&self) -> Result<(), crate::error::PlatformError> {
+        Err(crate::error::PlatformError::Unsupported("empty_recycle_bin".to_string()))
+    }
 }
 
 /// Performs OS-specific window and IME control.
@@ -219,6 +239,19 @@ pub trait WindowHelper: Send + Sync {
     fn is_pid_foreground(&self, _pid: u32) -> bool {
         true
     }
+
+    /// Returns `Some(true)` if the active window currently has a non-empty IME composition string.
+    fn active_ime_composing(&self) -> Option<bool> {
+        None
+    }
+
+    /// Returns `Some(true)` when the OS user preference selects Light app mode (`AppsUseLightTheme != 0`).
+    fn is_system_light_theme(&self) -> Option<bool> {
+        None
+    }
+
+    /// Synchronizes window DWM dark/light frame attributes with the active Kasumi theme.
+    fn sync_window_theme(&self, _is_light: bool) {}
 }
 
 /// Handle returned by [`HotkeyListener::listen`] to stop listening and unregister the hotkey.

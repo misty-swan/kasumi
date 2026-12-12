@@ -1,5 +1,8 @@
 //! Kasumi 常駐デーモン本体（`kasumi-daemon`）。
 
+pub mod path_provider;
+pub use path_provider::PathProvider;
+
 pub mod icon_cache;
 pub mod ipc_server;
 pub mod provider;
@@ -260,10 +263,10 @@ pub async fn run_daemon_with_options(
     let sqlite_path = db_path();
     let db = Arc::new(Mutex::new(Database::open(&sqlite_path)?));
     let (initial_apps, initial_usage, initial_affinity) = {
-        let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = db.lock().unwrap_or_else(|e| e.into_inner());
         (
             guard.list_apps()?,
-            guard.load_all_usage()?,
+            { let now_gc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0); let _ = guard.prune_stale_records(now_gc, 90 * 86_400); guard.load_all_usage()? },
             guard.load_all_query_affinity()?,
         )
     };
@@ -303,10 +306,12 @@ pub async fn run_daemon_with_options(
     app_provider.set_rescan_sender(rescan_tx.clone());
 
     let calc_provider = Arc::new(CalcProvider::new(Arc::clone(&launcher)));
+    let path_provider = Arc::new(PathProvider::new(Arc::clone(&launcher)));
     let web_provider = Arc::new(WebProvider::new(
         Arc::clone(&launcher),
         Arc::clone(&web_fallback_flag),
     ));
+    web_provider.update_web_settings(config.web_engines.clone(), config.default_web_url.clone());
     let system_provider = Arc::new(SystemProvider::with_available_update(
         sys_cmd_tx.clone(),
         Arc::clone(&launcher),
@@ -327,8 +332,9 @@ pub async fn run_daemon_with_options(
 
     let providers: Arc<Vec<Arc<dyn Provider>>> = Arc::new(vec![
         Arc::clone(&app_provider) as Arc<dyn Provider>,
+        path_provider as Arc<dyn Provider>,
         calc_provider as Arc<dyn Provider>,
-        web_provider as Arc<dyn Provider>,
+        Arc::clone(&web_provider) as Arc<dyn Provider>,
         system_provider as Arc<dyn Provider>,
     ]);
     let ipc_server = Arc::new(IpcServer::new(
@@ -344,7 +350,7 @@ pub async fn run_daemon_with_options(
     let (hotkey_handle, hotkey_label, hotkey_conflict) =
         register_hotkey(&hotkey_listener, &config.hotkey, hotkey_tx.clone());
 
-    let app_watcher = start_app_watcher(&scanner, &config.extra_scan_dirs, rescan_tx.clone());
+    let app_watcher = start_app_watcher(&scanner, &config.expanded_extra_scan_dirs(), rescan_tx.clone());
 
     let (cfg_watch_tx, mut cfg_watch_rx) = mpsc::channel::<()>(1);
     let _config_watcher = resolved_config_path
@@ -513,7 +519,6 @@ pub async fn run_daemon_with_options(
                             &mut shutdown_rx,
                         )
                         .await;
-                        while rescan_rx.try_recv().is_ok() {}
                     }
                 }
             }
@@ -591,6 +596,7 @@ pub async fn run_daemon_with_options(
             ui_manager: Arc::clone(&ui_manager),
             ipc_server: Arc::clone(&ipc_server),
             app_provider: Arc::clone(&app_provider),
+            web_provider: Arc::clone(&web_provider),
             web_fallback_flag: Arc::clone(&web_fallback_flag),
             check_updates_enabled: Arc::clone(&check_updates_enabled),
             available_update: Arc::clone(&available_update),
@@ -721,6 +727,7 @@ struct ControlContext {
     ui_manager: Arc<UiManager>,
     ipc_server: Arc<IpcServer>,
     app_provider: Arc<AppProvider>,
+    web_provider: Arc<WebProvider>,
     web_fallback_flag: Arc<AtomicBool>,
     check_updates_enabled: Arc<AtomicBool>,
     available_update: Arc<RwLock<Option<ReleaseInfo>>>,
@@ -948,6 +955,10 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) {
     }
 
     ctx.app_provider.update_search_config(&new_config);
+    ctx.web_provider.update_web_settings(
+        new_config.web_engines.clone(),
+        new_config.default_web_url.clone(),
+    );
     ctx.web_fallback_flag
         .store(new_config.web_fallback, Ordering::Relaxed);
     ctx.check_updates_enabled
@@ -957,12 +968,14 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) {
     if new_config.ui_idle_timeout_secs != old_config.ui_idle_timeout_secs
         || new_config.reset_ime_on_show != old_config.reset_ime_on_show
         || new_config.monitor_policy != old_config.monitor_policy
+        || new_config.theme != old_config.theme
     {
         ctx.ui_manager
-            .notify_config_updated(
+            .notify_config_updated_with_theme(
                 new_config.ui_idle_timeout_secs,
                 new_config.reset_ime_on_show,
                 new_config.monitor_policy,
+                new_config.theme,
             )
             .await;
     }
@@ -970,7 +983,7 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) {
     let dirs_changed = new_config.extra_scan_dirs != old_config.extra_scan_dirs;
     let excl_changed = new_config.excluded_apps != old_config.excluded_apps;
     let new_watcher = if dirs_changed {
-        start_app_watcher(&ctx.scanner, &new_config.extra_scan_dirs, ctx.rescan_tx.clone())
+        start_app_watcher(&ctx.scanner, &new_config.expanded_extra_scan_dirs(), ctx.rescan_tx.clone())
     } else {
         None
     };
@@ -1021,7 +1034,7 @@ async fn rescan_and_sync(
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.is_scanning = true;
         guard.sync_tray();
-        (guard.config.extra_scan_dirs.clone(), guard.config.excluded_apps.clone())
+        (guard.config.expanded_extra_scan_dirs(), guard.config.excluded_apps.clone())
     };
     let _scan_guard = ScanStateGuard {
         flag: scan_in_progress,

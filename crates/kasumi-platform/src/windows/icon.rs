@@ -24,7 +24,7 @@ use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON,
-    SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
+    SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
@@ -150,6 +150,21 @@ impl WindowsIconExtractor {
 
 impl IconExtractor for WindowsIconExtractor {
     fn extract_png(&self, entry: &AppEntry, size: u32) -> Result<Option<Vec<u8>>, PlatformError> {
+        let mut settings_fallback_entry: Option<kasumi_core::AppEntry> = None;
+        if let Some(p) = entry.exec_path.as_ref() {
+            if p.to_string_lossy().starts_with("ms-settings:") {
+                let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                let settings_exe = std::path::PathBuf::from(sys_root)
+                    .join("ImmersiveControlPanel")
+                    .join("SystemSettings.exe");
+                if settings_exe.is_file() {
+                    let mut cloned = entry.clone();
+                    cloned.exec_path = Some(settings_exe);
+                    settings_fallback_entry = Some(cloned);
+                }
+            }
+        }
+        let entry = settings_fallback_entry.as_ref().unwrap_or(entry);
         if size == 0 {
             return Ok(None);
         }
@@ -211,7 +226,7 @@ fn extract_shell_item_icon_png(
         cx: size as i32,
         cy: size as i32,
     };
-    let hbitmap = unsafe { factory.GetImage(desired, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK) }
+    let hbitmap = unsafe { factory.GetImage(desired, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY) }
         .map_err(|e| PlatformError::Os(format!("IShellItemImageFactory::GetImage failed: {e}")))?;
 
     let Some(bitmap_guard) = HBitmapGuard::new(hbitmap) else {
@@ -456,7 +471,7 @@ fn encode_rgba_to_png(
     let final_img = if width == target_size && height == target_size {
         img
     } else {
-        image::imageops::resize(&img, target_size, target_size, FilterType::Lanczos3)
+        image::imageops::resize(&img, target_size, target_size, FilterType::Triangle)
     };
 
     let mut png_bytes = Vec::new();

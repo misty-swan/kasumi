@@ -10,7 +10,7 @@ use lru::LruCache;
 pub const DEFAULT_ICON_CACHE_CAPACITY: usize = 64;
 
 /// Default maximum icon file size in bytes (2 MiB) allowed to be loaded into memory.
-pub const DEFAULT_MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+pub const DEFAULT_MAX_ICON_BYTES: u64 = 256 * 1024;
 
 /// Bounded LRU cache for application icons rendered in the launcher list.
 pub struct IconLruCache {

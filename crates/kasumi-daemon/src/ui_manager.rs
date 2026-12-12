@@ -39,6 +39,7 @@ struct UiState {
     ui_idle_timeout_secs: u64,
     reset_ime_on_show: bool,
     monitor_policy: MonitorPolicy,
+    theme: kasumi_core::ThemePreference,
 }
 
 impl UiState {
@@ -57,6 +58,7 @@ impl UiState {
             ui_idle_timeout_secs: config.ui_idle_timeout_secs,
             reset_ime_on_show: config.reset_ime_on_show,
             monitor_policy: config.monitor_policy,
+            theme: config.theme,
         }
     }
 }
@@ -280,7 +282,9 @@ impl UiManager {
 
         Self::reap_exited_child(&mut state);
 
-        state.ipc_tx = Some(tx.clone());
+        if let Some(old_tx) = state.ipc_tx.replace(tx.clone()) {
+            let _ = old_tx.send(DaemonToUi::Quit);
+        }
         state.active_conn_id = conn_id;
         state.visible = false;
         state.spawned_at = None;
@@ -290,8 +294,7 @@ impl UiManager {
         let cfg_msg = DaemonToUi::ConfigUpdated {
             ui_idle_timeout_secs: state.ui_idle_timeout_secs,
             reset_ime_on_show: state.reset_ime_on_show,
-            monitor_policy: state.monitor_policy,
-        };
+            monitor_policy: state.monitor_policy, theme: state.theme };
         if let Err(err) = tx.send(cfg_msg).await {
             tracing::debug!(conn_id, error = %err, "failed to send initial ConfigUpdated to UI");
         }
@@ -356,7 +359,7 @@ impl UiManager {
             state.pending_show = false;
             state.spawned_hidden = false;
         }
-        Self::reap_exited_child(&mut state);
+        if let Some(child) = state.child.take() { spawn_reap_child(child); }
         tracing::info!(conn_id, "received UI shutdown notice");
     }
 
@@ -378,11 +381,29 @@ impl UiManager {
         reset_ime_on_show: bool,
         monitor_policy: MonitorPolicy,
     ) {
+        let theme = self.state.lock().await.theme;
+        self.notify_config_updated_with_theme(
+            ui_idle_timeout_secs,
+            reset_ime_on_show,
+            monitor_policy,
+            theme,
+        )
+        .await;
+    }
+
+    pub async fn notify_config_updated_with_theme(
+        &self,
+        ui_idle_timeout_secs: u64,
+        reset_ime_on_show: bool,
+        monitor_policy: MonitorPolicy,
+        theme: kasumi_core::ThemePreference,
+    ) {
         let tx = {
             let mut state = self.state.lock().await;
             state.ui_idle_timeout_secs = ui_idle_timeout_secs;
             state.reset_ime_on_show = reset_ime_on_show;
             state.monitor_policy = monitor_policy;
+            state.theme = theme;
             state.ipc_tx.clone()
         };
         if let Some(tx) = tx {
@@ -391,6 +412,7 @@ impl UiManager {
                     ui_idle_timeout_secs,
                     reset_ime_on_show,
                     monitor_policy,
+                    theme,
                 })
                 .await
             {
@@ -588,4 +610,17 @@ mod tests {
         assert_eq!(rx.try_recv().ok(), Some(DaemonToUi::Hide));
         assert!(!mgr.state.lock().await.visible);
     }
+}
+
+
+fn spawn_reap_child(mut child: tokio::process::Child) {
+    tokio::spawn(async move {
+        if tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    });
 }

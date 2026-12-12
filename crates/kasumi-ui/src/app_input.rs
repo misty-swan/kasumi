@@ -136,7 +136,7 @@ impl KasumiApp {
         modifiers: Modifiers,
         repeat: bool,
     ) -> Task<Message> {
-        if modifiers.alt() && !modifiers.control() && !modifiers.shift() && !modifiers.logo() {
+        if modifiers.alt() && !(self.query.is_empty() && self.shown_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(150))) && !modifiers.control() && !modifiers.shift() && !modifiers.logo() {
             if let Some(idx) = alt_digit_index(&key, physical_key) {
                 if idx < self.results.len() {
                     self.selected_index = idx;

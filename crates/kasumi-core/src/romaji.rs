@@ -2,9 +2,24 @@
 
 /// ASCII ローマ字入力をひらがな文字列へ変換する（訓令式・ヘボン式両対応）。
 ///
-/// 非ローマ字文字列（英単語の子音クラスタ・記号・数字など）や変換結果が空の場合は `None` を返す。
-/// 入力途中の末尾子音 1〜2 文字（例: `dentak` → `でんた`, `memoch` → `めも`）は安全に切り捨てる。
+/// 入力途中の末尾子音 1〜3 文字（例: `dentak` → `でんた`, `memoch` → `めも`, `selts` → `せ`）は安全に切り捨てる。
 pub fn romaji_to_hiragana(input: &str) -> Option<String> {
+    convert_romaji_internal(input, false)
+}
+
+/// 単語末尾の単一 `n` を `ん` として確定変換した副候補を返す（例: `fusen` → `Some("ふせん")`）。
+///
+/// `romaji_to_hiragana(input)` と同一結果になる場合は重複照合を避けるため `None` を返す。
+pub fn romaji_to_hiragana_exact_n(input: &str) -> Option<String> {
+    let exact = convert_romaji_internal(input, true)?;
+    if romaji_to_hiragana(input).as_deref() == Some(exact.as_str()) {
+        None
+    } else {
+        Some(exact)
+    }
+}
+
+fn convert_romaji_internal(input: &str, finalize_trailing_n: bool) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() || !trimmed.is_ascii() {
         return None;
@@ -22,7 +37,7 @@ pub fn romaji_to_hiragana(input: &str) -> Option<String> {
             out.push(' ');
         }
         let lower = raw_word.to_ascii_lowercase();
-        if !convert_word(lower.as_bytes(), &mut out) {
+        if !convert_word(lower.as_bytes(), &mut out, finalize_trailing_n) {
             return None;
         }
     }
@@ -41,7 +56,7 @@ pub fn romaji_to_hiragana(input: &str) -> Option<String> {
     }
 }
 
-fn convert_word(bytes: &[u8], out: &mut String) -> bool {
+fn convert_word(bytes: &[u8], out: &mut String, finalize_trailing_n: bool) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         let rem = &bytes[i..];
@@ -86,6 +101,10 @@ fn convert_word(bytes: &[u8], out: &mut String) -> bool {
                 continue;
             }
         }
+        if finalize_trailing_n && rem == b"n" {
+            out.push('ん');
+            return true;
+        }
         if let Some(ch) = match_romaji_1(rem[0]) {
             out.push(ch);
             i += 1;
@@ -110,6 +129,7 @@ fn is_valid_trailing_consonants(rem: &[u8]) -> bool {
                 | b"dz" | b"ny" | b"hy" | b"fy" | b"fw" | b"by" | b"py" | b"my" | b"ry"
                 | b"vy" | b"wh" | b"ly" | b"lt" | b"lw" | b"xy" | b"xt" | b"xw"
         ),
+        [a, b, c] => matches!(&[*a, *b, *c], b"lts" | b"xts" | b"tch"),
         _ => false,
     }
 }
@@ -223,6 +243,7 @@ const BUILTIN_SYNONYMS: &[SynonymEntry] = &[
     SynonymEntry { names: &["ペイント", "paint"], stems: &["mspaint", "pbrush"], synonyms: &["ぺいんと", "おえかき", "paint", "mspaint"] },
     SynonymEntry { names: &["コントロールパネル", "controlpanel"], stems: &["control"], synonyms: &["こんとろーるぱねる", "こんぱね", "control panel", "control"] },
     SynonymEntry { names: &["タスクマネージャー", "taskmanager"], stems: &["taskmgr"], synonyms: &["たすくまねーじゃー", "たすまね", "task manager", "taskmgr"] },
+    SynonymEntry { names: &["タスクスケジューラ", "タスクスケジューラー", "taskscheduler"], stems: &["taskschd"], synonyms: &["たすくすけじゅーらー", "たすくすけじゅーら", "task scheduler", "taskschd"] },
     SynonymEntry { names: &["エクスプローラー", "fileexplorer"], stems: &["explorer"], synonyms: &["えくすぷろーらー", "ふぁいる", "file explorer", "explorer"] },
     SynonymEntry { names: &["コマンドプロンプト", "commandprompt"], stems: &["cmd"], synonyms: &["こまんどぷろんぷと", "こまんど", "command prompt", "cmd"] },
     SynonymEntry { names: &["windowspowershell", "powershell"], stems: &["powershell", "pwsh"], synonyms: &["ぱわーしぇる", "powershell", "pwsh"] },
@@ -255,6 +276,9 @@ const BUILTIN_SYNONYMS: &[SynonymEntry] = &[
     SynonymEntry { names: &["スクリーンキーボード", "on-screenkeyboard"], stems: &["osk"], synonyms: &["すくりーんきーぼーど", "on-screen keyboard", "osk"] },
     SynonymEntry { names: &["ナレーター", "narrator"], stems: &["narrator"], synonyms: &["なれーたー", "よみあげ", "narrator"] },
     SynonymEntry { names: &["サウンドレコーダー", "ボイスレコーダー", "soundrecorder"], stems: &["soundrecorder"], synonyms: &["さうんどれこーだー", "ぼいすれこーだー", "ろくおん", "recorder"] },
+    SynonymEntry { names: &["ファイル名を指定して実行", "run"], stems: &[], synonyms: &["ふぁいるめいをしていしてじっこう", "じっこう", "run"] },
+    SynonymEntry { names: &["ごみ箱", "ゴミ箱", "recyclebin"], stems: &[], synonyms: &["ごみばこ", "recycle bin", "trash"] },
+    SynonymEntry { names: &["ネットワーク接続", "networkconnections"], stems: &["ncpa"], synonyms: &["ねっとわーくせつぞく", "network connections", "ncpa"] },
 ];
 
 /// Windows 日本語環境の代表的な標準アプリの読み・英語シノニム一覧を返す。
@@ -262,6 +286,10 @@ pub fn builtin_japanese_synonyms(name: &str, exec_stem: Option<&str>) -> &'stati
     let norm_name: String = name
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '\u{3000}')
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32((c as u32) - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
         .flat_map(char::to_lowercase)
         .collect();
     let norm_stem = exec_stem.map(|s| {
@@ -269,12 +297,18 @@ pub fn builtin_japanese_synonyms(name: &str, exec_stem: Option<&str>) -> &'stati
         lower
             .strip_suffix(".exe")
             .or_else(|| lower.strip_suffix(".msc"))
+            .or_else(|| lower.strip_suffix(".cpl"))
             .unwrap_or(&lower)
             .to_string()
     });
 
     for entry in BUILTIN_SYNONYMS {
-        if !norm_name.is_empty() && entry.names.iter().any(|n| *n == norm_name) {
+        if !norm_name.is_empty()
+            && entry
+                .names
+                .iter()
+                .any(|n| norm_name == *n || (n.len() >= 4 && norm_name.starts_with(n)))
+        {
             return entry.synonyms;
         }
         if let Some(stem) = norm_stem.as_deref() {
@@ -305,6 +339,9 @@ mod tests {
         assert_eq!(romaji_to_hiragana("tsuki").as_deref(), Some("つき"));
         assert_eq!(romaji_to_hiragana("tuki").as_deref(), Some("つき"));
         assert_eq!(romaji_to_hiragana("fusen").as_deref(), Some("ふせ"));
+        assert_eq!(romaji_to_hiragana_exact_n("fusen").as_deref(), Some("ふせん"));
+        assert_eq!(romaji_to_hiragana_exact_n("dentaku"), None);
+        assert_eq!(romaji_to_hiragana("selts").as_deref(), Some("せ"));
         assert_eq!(romaji_to_hiragana("husenn").as_deref(), Some("ふせん"));
         assert_eq!(romaji_to_hiragana("jisho").as_deref(), Some("じしょ"));
         assert_eq!(romaji_to_hiragana("zisyasya").as_deref(), Some("じしゃしゃ"));
@@ -320,7 +357,8 @@ mod tests {
         assert!(BUILTIN_SYNONYMS.len() >= 30);
         assert!(builtin_japanese_synonyms("電卓", None).contains(&"でんたく"));
         assert!(builtin_japanese_synonyms("コントロール パネル", None).contains(&"こんぱね"));
-        assert!(builtin_japanese_synonyms("切り取り & スケッチ", None).contains(&"きりとり"));
+        assert!(builtin_japanese_synonyms("切り取り ＆ スケッチ", None).contains(&"きりとり"));
         assert!(builtin_japanese_synonyms("Unknown", Some("regedit")).contains(&"れじすとり"));
+        assert!(builtin_japanese_synonyms("タスク スケジューラ", None).contains(&"taskschd"));
     }
 }

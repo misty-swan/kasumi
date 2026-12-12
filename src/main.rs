@@ -50,6 +50,7 @@ fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<CliArgs, Stri
             return Err(format!("不正な UTF-8 引数です: {:?}", arg));
         };
         match s {
+            "--wait-pid" => { let _ = iter.next(); }
             "--daemon" => set_mode(&mut mode, Mode::Daemon)?,
             "--show" => set_mode(&mut mode, Mode::Show)?,
             "--toggle" => set_mode(&mut mode, Mode::Toggle)?,
@@ -103,6 +104,16 @@ fn init_tracing() {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     if let Ok(log_path) = std::env::var("KASUMI_LOG_FILE") {
+        {
+            let log_p = std::path::Path::new(&log_path);
+            if let Ok(meta) = std::fs::metadata(log_p) {
+                if meta.len() > 1_048_576 {
+                    let mut old_os = log_p.as_os_str().to_os_string();
+                    old_os.push(".old");
+                    let _ = std::fs::rename(log_p, std::path::PathBuf::from(old_os));
+                }
+            }
+        }
         let trimmed = log_path.trim();
         if !trimmed.is_empty() {
             if let Ok(file) = OpenOptions::new().create(true).append(true).open(trimmed) {
@@ -124,15 +135,12 @@ fn init_tracing() {
 }
 
 fn daemon_mutex_name() -> String {
-    let user = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "default".to_string());
-    format!("kasumi-daemon-{user}")
+    kasumi_core::daemon_mutex_name()
 }
 
 fn run_or_signal(config_path: Option<PathBuf>, show_on_startup: bool, cmd: Option<UiToDaemon>) -> Result<(), String> {
     let mutex_name = daemon_mutex_name();
-    let rt = || tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| format!("Tokio 初期化失敗: {e}"));
+    let rt = || tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(2).thread_keep_alive(std::time::Duration::from_secs(10)).build().map_err(|e| format!("Tokio 初期化失敗: {e}"));
     match kasumi_platform::try_acquire_single_instance(&mutex_name) {
         Ok(Some(_guard)) => {
             info!(version = VERSION, ?config_path, show_on_startup, "Kasumi デーモンを起動します");
@@ -205,6 +213,10 @@ fn run_self_update() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    kasumi_platform::harden_process_security();
+    if let Some(code) = handle_early_v04_cli_flags() {
+        return std::process::ExitCode::from(code);
+    }
     kasumi_platform::attach_parent_console();
     kasumi_platform::cleanup_old_executable();
     let cli = match parse_args(std::env::args_os()) {
@@ -272,4 +284,50 @@ mod tests {
         assert!(parse_args(os_args(&["kasumi", "--config"])).is_err());
         assert!(parse_args(os_args(&["kasumi", "--unknown"])).is_err());
     }
+}
+
+
+fn handle_early_v04_cli_flags() -> Option<u8> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wait-pid" => {
+                if let Some(pid_str) = args.get(i + 1) {
+                    if let Ok(pid) = pid_str.parse::<u32>() {
+                        kasumi_platform::wait_for_process_exit(pid, 15_000);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "--check-config" => {
+                #[cfg(windows)]
+                kasumi_platform::windows::attach_parent_console();
+                let cfg_path = kasumi_core::config_path();
+                match kasumi_core::load_config(Some(&cfg_path)) {
+                    Ok(cfg) => {
+                        println!("OK: 設定ファイルは正常です ({})", cfg_path.display());
+                        println!("  hotkey         = {:?}", cfg.hotkey);
+                        println!("  theme          = {:?}", cfg.theme);
+                        println!("  max_results    = {}", cfg.max_results);
+                        println!("  aliases        = {} 件", cfg.aliases.len());
+                        println!("  web_engines    = {} 件", cfg.web_engines.len());
+                        for dir in cfg.expanded_extra_scan_dirs() {
+                            let status = if dir.is_dir() { "OK" } else { "MISSING" };
+                            println!("  extra_scan_dir = {} [{}]", dir.display(), status);
+                        }
+                        return Some(0);
+                    }
+                    Err(err) => {
+                        eprintln!("ERROR: 設定ファイルの検証に失敗しました ({}): {err}", cfg_path.display());
+                        return Some(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }

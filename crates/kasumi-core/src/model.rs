@@ -24,6 +24,16 @@ pub enum MonitorPolicy {
     Primary,
 }
 
+/// Visual theme preference configured in `config.toml`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
 /// Origin from which an application entry was discovered.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppSource {
@@ -146,6 +156,9 @@ pub struct UsageRecord {
     pub item_id: String,
     pub launch_count: u64,
     pub last_used_at: i64,
+    /// Fixed-point EWMA score (`1000 == 1.0`). `0` falls back to `launch_count`.
+    #[serde(default)]
+    pub ewma_milli: u64,
 }
 
 /// Per-query selection history for Query-Item Affinity learning.
@@ -155,4 +168,7 @@ pub struct QueryAffinityRecord {
     pub item_id: String,
     pub select_count: u64,
     pub last_used_at: i64,
+    /// Fixed-point EWMA score (`1000 == 1.0`). `0` falls back to `select_count`.
+    #[serde(default)]
+    pub ewma_milli: u64,
 }

@@ -211,13 +211,36 @@ where
             }
             outgoing = rx.recv() => {
                 match outgoing {
-                    Some(msg) => {
-                        if let Err(err) = write_frame(&mut writer, &msg).await {
-                            tracing::warn!(
-                                endpoint = %endpoint,
-                                error = %err,
-                                "IPC write error; tearing down session"
-                            );
+                    Some(first_msg) => {
+                        let mut to_send = Vec::with_capacity(2);
+                        if matches!(first_msg, UiToDaemon::Search { .. }) {
+                            let mut latest = first_msg;
+                            while let Ok(queued) = rx.try_recv() {
+                                if matches!(queued, UiToDaemon::Search { .. }) {
+                                    latest = queued;
+                                } else {
+                                    to_send.push(latest);
+                                    latest = queued;
+                                    break;
+                                }
+                            }
+                            to_send.push(latest);
+                        } else {
+                            to_send.push(first_msg);
+                        }
+                        let mut write_failed = false;
+                        for msg in to_send {
+                            if let Err(err) = write_frame(&mut writer, &msg).await {
+                                tracing::warn!(
+                                    endpoint = %endpoint,
+                                    error = %err,
+                                    "IPC write error; tearing down session"
+                                );
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                        if write_failed {
                             break SessionEnd::TransportError;
                         }
                     }

@@ -24,14 +24,14 @@ All release signing requests are triggered exclusively by GitHub Actions on offi
 
 ## Privacy Policy
 
-Kasumi is a completely offline, local-only application launcher:
+Kasumi is a local-first application launcher designed with strict privacy boundaries:
 
-- It does **not** collect, transmit, or share any telemetry, analytics, usage statistics, or personal data over the network.
-- Application index metadata, icon caches, and local launch-frequency records (Frecency) are stored exclusively on the user's local machine under `%LOCALAPPDATA%\kasumi\` and `%APPDATA%\kasumi\`.
-- It makes **zero** outbound network requests during normal operation.
+- It does **not** collect, transmit, or share any telemetry, analytics, search queries, usage statistics, or personal data over the network.
+- Application index metadata, icon caches, and local launch-frequency records (Frecency / Query Affinity) are stored exclusively on the user's local machine under `%LOCALAPPDATA%\kasumi\` and `%APPDATA%\kasumi\`.
+- The **only** outbound network request made by Kasumi is checking GitHub Releases (`https://api.github.com/repos/misty-swan/kasumi/releases/latest`) for newer versions (and downloading verified official release assets from `https://github.com/misty-swan/kasumi/releases/` when the user initiates an update). Automatic update checks can be completely disabled by setting `check_updates = false` in `config.toml`.
 
 ---
 
 # コード署名ポリシー（日本語要約）
 
-Kasumi の公式 Windows リリース配布物（`kasumi.exe` および `kasumi-setup-x86_64.exe`）は、GitHub-hosted runner 上でタグ（`v*`）からビルドされた成果物のみを対象とし、SignPath Foundation の OSS 向け無料コード署名を利用する方針です。Kasumi は完全にローカル完結で動作し、テレメトリや個人情報の外部送信は一切行いません。
+Kasumi の公式 Windows リリース配布物（`kasumi.exe` および `kasumi-setup-x86_64.exe`）は、GitHub-hosted runner 上でタグ（`v*`）からビルドされた成果物のみを対象とし、SignPath Foundation の OSS 向け無料コード署名を利用する方針です。Kasumi はテレメトリ・検索履歴・個人情報の外部送信を一切行わず、外部通信は GitHub Releases の新バージョン確認および自己更新アセット取得（`config.toml` の `check_updates = false` で完全無効化可能）のみに限定されています。

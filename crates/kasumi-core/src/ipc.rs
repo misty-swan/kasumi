@@ -1,11 +1,14 @@
+use std::fmt::Write as _;
+
 use serde::{de::DeserializeOwned, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::CoreError;
-use crate::model::{ExecuteOutcome, MonitorPolicy, SearchItem};
+use crate::model::{ExecuteOutcome, MonitorPolicy, SearchItem, ThemePreference};
 
-/// Maximum allowed IPC payload size (16 MiB) to guard against malformed frames.
-pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+/// Maximum allowed IPC payload size (256 KiB) to prevent memory spikes on malformed frames.
+pub const MAX_FRAME_SIZE: usize = 256 * 1024;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum UiToDaemon {
@@ -26,7 +29,9 @@ pub enum UiToDaemon {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum DaemonToUi {
     Show,
+    Refocus,
     Hide,
+    Quit,
     SearchResults { seq: u64, items: Vec<SearchItem> },
     ExecuteResult { outcome: ExecuteOutcome },
     ExecuteError { message: String },
@@ -34,37 +39,69 @@ pub enum DaemonToUi {
         ui_idle_timeout_secs: u64,
         reset_ime_on_show: bool,
         monitor_policy: MonitorPolicy,
+        #[serde(default)]
+        theme: ThemePreference,
     },
     Pong,
 }
 
-/// Returns the platform-specific IPC endpoint name/path.
-/// - Windows: `\\.\pipe\kasumi-ipc-<username>`
-/// - Unix/macOS: `<temp_dir>/kasumi-<username>.sock`
-pub fn ipc_endpoint() -> String {
+/// Derives a deterministic, collision-resistant per-user token safe for Windows
+/// Named Pipes, Win32 Named Mutexes, and Unix socket filenames.
+pub fn user_instance_token_from(raw_user: &str) -> String {
+    let trimmed = raw_user.trim();
+    if !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return trimmed.to_string();
+    }
+
+    let ascii_prefix: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    let digest = Sha256::digest(raw_user.as_bytes());
+    let mut hex = String::with_capacity(8);
+    for &b in &digest[..4] {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    if ascii_prefix.is_empty() {
+        format!("u_{hex}")
+    } else {
+        format!("{ascii_prefix}_{hex}")
+    }
+}
+
+/// Returns the current OS user's safe instance token.
+pub fn user_instance_token() -> String {
     let raw_user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "default".to_string());
-    let sanitized: String = raw_user
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    user_instance_token_from(&raw_user)
+}
+
+/// Returns the per-user single-instance daemon mutex name (`kasumi-daemon-<token>`).
+pub fn daemon_mutex_name() -> String {
+    format!("kasumi-daemon-{}", user_instance_token())
+}
+
+/// Returns the platform-specific IPC endpoint name/path.
+/// - Windows: `\\.\pipe\kasumi-ipc-<token>`
+/// - Unix/macOS: `<temp_dir>/kasumi-<token>.sock`
+pub fn ipc_endpoint() -> String {
+    let token = user_instance_token();
 
     #[cfg(windows)]
     {
-        format!(r"\\.\pipe\kasumi-ipc-{}", sanitized)
+        format!(r"\\.\pipe\kasumi-ipc-{}", token)
     }
 
     #[cfg(not(windows))]
     {
         let mut path = std::env::temp_dir();
-        path.push(format!("kasumi-{}.sock", sanitized));
+        path.push(format!("kasumi-{}.sock", token));
         path.to_string_lossy().into_owned()
     }
 }
@@ -150,6 +187,16 @@ mod tests {
         assert_eq!(decoded, msg);
     }
 
+    #[test]
+    fn user_token_disambiguates_non_ascii_usernames() {
+        assert_eq!(user_instance_token_from("misty"), "misty");
+        let t1 = user_instance_token_from("佐藤");
+        let t2 = user_instance_token_from("鈴木");
+        assert_ne!(t1, t2);
+        assert!(t1.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        assert!(t2.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    }
+
     #[tokio::test]
     async fn roundtrip_async_stream_and_eof() {
         let original = DaemonToUi::SearchResults {
@@ -158,7 +205,7 @@ mod tests {
                 id: "apps:1".to_string(),
                 provider_id: "apps".to_string(),
                 title: "Notepad".to_string(),
-                subtitle: Some("C:\\Windows\\notepad.exe".to_string()),
+                subtitle: Some(r"C:\Windows\notepad.exe".to_string()),
                 icon: Some(IconRef::CachePath(PathBuf::from("/tmp/icon.png"))),
                 score: 900,
                 actions: vec![Action {
@@ -196,6 +243,8 @@ mod tests {
         }
 
         for dmsg in [
+            DaemonToUi::Refocus,
+            DaemonToUi::Quit,
             DaemonToUi::ExecuteError {
                 message: "起動失敗".to_string(),
             },
@@ -203,6 +252,7 @@ mod tests {
                 ui_idle_timeout_secs: 120,
                 reset_ime_on_show: true,
                 monitor_policy: MonitorPolicy::ActiveWindow,
+                theme: ThemePreference::System,
             },
         ] {
             let f = encode_frame(&dmsg).unwrap();

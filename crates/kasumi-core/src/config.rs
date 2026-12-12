@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::model::MonitorPolicy;
+use crate::model::{MonitorPolicy, ThemePreference};
 
 /// Default global hotkey used when unset or blank.
 pub const DEFAULT_HOTKEY: &str = "Alt+Space";
@@ -14,9 +14,15 @@ pub const DEFAULT_HOTKEY: &str = "Alt+Space";
 pub const DEFAULT_MAX_RESULTS: usize = 10;
 /// Upper bound for `max_results` to keep UI layout and rendering bounded.
 pub const MAX_ALLOWED_RESULTS: usize = 100;
+/// Default fallback web search URL template (`{query}` is replaced with encoded query).
+pub const DEFAULT_WEB_SEARCH_URL: &str = "https://www.google.com/search?q={query}";
 
 fn default_true() -> bool {
     true
+}
+
+fn default_web_search_url() -> String {
+    DEFAULT_WEB_SEARCH_URL.to_string()
 }
 
 /// User configuration loaded from `config.toml`.
@@ -29,6 +35,10 @@ pub struct Config {
     pub excluded_apps: Vec<String>,
     pub pinned_apps: Vec<String>,
     pub aliases: BTreeMap<String, String>,
+    pub web_engines: BTreeMap<String, String>,
+    #[serde(default = "default_web_search_url")]
+    pub default_web_url: String,
+    pub theme: ThemePreference,
     pub max_results: usize,
     pub autostart: bool,
     #[serde(default = "default_true")]
@@ -47,6 +57,9 @@ impl Default for Config {
             excluded_apps: Vec::new(),
             pinned_apps: Vec::new(),
             aliases: BTreeMap::new(),
+            web_engines: BTreeMap::new(),
+            default_web_url: DEFAULT_WEB_SEARCH_URL.to_string(),
+            theme: ThemePreference::Dark,
             max_results: DEFAULT_MAX_RESULTS,
             autostart: false,
             check_updates: true,
@@ -59,11 +72,6 @@ impl Default for Config {
 
 impl Config {
     /// Normalizes and clamps user-edited config values to safe operational bounds.
-    ///
-    /// - Empty or whitespace-only `hotkey` falls back to [`DEFAULT_HOTKEY`].
-    /// - `max_results == 0` falls back to [`DEFAULT_MAX_RESULTS`], and values above
-    ///   [`MAX_ALLOWED_RESULTS`] are clamped to `100`.
-    /// - Blank entries in `excluded_apps` and `extra_scan_dirs` are removed.
     pub fn sanitize(&mut self) {
         let trimmed_hotkey = self.hotkey.trim();
         if trimmed_hotkey.is_empty() {
@@ -76,6 +84,13 @@ impl Config {
             self.max_results = DEFAULT_MAX_RESULTS;
         } else if self.max_results > MAX_ALLOWED_RESULTS {
             self.max_results = MAX_ALLOWED_RESULTS;
+        }
+
+        let trimmed_web_url = self.default_web_url.trim();
+        if trimmed_web_url.is_empty() {
+            self.default_web_url = DEFAULT_WEB_SEARCH_URL.to_string();
+        } else if trimmed_web_url.len() != self.default_web_url.len() {
+            self.default_web_url = trimmed_web_url.to_string();
         }
 
         self.excluded_apps = self
@@ -109,7 +124,108 @@ impl Config {
                 }
             })
             .collect();
+
+        self.web_engines = std::mem::take(&mut self.web_engines)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let kt = k.trim().to_lowercase();
+                let vt = v.trim();
+                if kt.is_empty() || vt.is_empty() {
+                    None
+                } else {
+                    Some((kt, vt.to_string()))
+                }
+            })
+            .collect();
     }
+
+    /// Returns `extra_scan_dirs` with `%VAR%` and leading `~` expanded against process env.
+    pub fn expanded_extra_scan_dirs(&self) -> Vec<PathBuf> {
+        self.extra_scan_dirs
+            .iter()
+            .filter_map(|p| {
+                let raw = p.to_string_lossy();
+                let expanded = expand_env_vars(raw.trim());
+                if expanded.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(expanded))
+                }
+            })
+            .collect()
+    }
+}
+
+/// Expands Windows `%VAR%` environment placeholders and leading `~/` or `~\` home paths.
+pub fn expand_env_vars(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let after_tilde = if trimmed == "~" {
+        if let Some(home) = dirs::home_dir() {
+            home.to_string_lossy().into_owned()
+        } else {
+            trimmed.to_string()
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = dirs::home_dir() {
+            home.join(rest).to_string_lossy().into_owned()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    if !after_tilde.contains('%') {
+        return after_tilde;
+    }
+
+    let mut out = String::with_capacity(after_tilde.len() + 16);
+    let mut rest = after_tilde.as_str();
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 1..];
+        if let Some(end) = after_open.find('%') {
+            let var_name = &after_open[..end];
+            if !var_name.is_empty()
+                && var_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '(' | ')'))
+            {
+                if let Some(val) = lookup_env_case_insensitive(var_name) {
+                    out.push_str(&val);
+                    rest = &after_open[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            rest = after_open;
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn lookup_env_case_insensitive(name: &str) -> Option<String> {
+    if let Ok(val) = std::env::var(name) {
+        return Some(val);
+    }
+    for (k, v) in std::env::vars_os() {
+        if k.to_str().is_some_and(|ks| ks.eq_ignore_ascii_case(name)) {
+            return v.into_string().ok();
+        }
+    }
+    None
 }
 
 /// Returns the configuration directory (`<config_dir>/kasumi`).
@@ -141,9 +257,12 @@ pub fn icons_dir() -> PathBuf {
     data_dir().join("icons")
 }
 
+/// Returns the private temporary self-update directory (`<data_local_dir>/kasumi/updates`).
+pub fn updates_dir() -> PathBuf {
+    data_dir().join("updates")
+}
+
 /// Loads `Config` from `path` (or the default `config_path()` if `None`).
-///
-/// If the file does not exist, returns `Config::default()`.
 pub fn load_config(path: Option<&Path>) -> Result<Config, CoreError> {
     let resolved;
     let target = match path {
@@ -165,8 +284,7 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, CoreError> {
     }
 }
 
-/// Loads `Config` leniently, falling back to [`Config::default()`] with a Japanese
-/// warning message on TOML syntax or I/O errors so the launcher never crashes.
+/// Loads `Config` leniently, falling back to [`Config::default()`] with a Japanese warning.
 pub fn load_config_lenient(path: Option<&Path>) -> (Config, Option<String>) {
     match load_config(path) {
         Ok(cfg) => (cfg, None),
@@ -190,7 +308,7 @@ pub fn render_default_config_template(initial_autostart: bool) -> String {
     format!(
         r#"# Kasumi 設定ファイル (config.toml)
 
-# グローバルホットキー (例: "Alt+Space", "Ctrl+Space")
+# グローバルホットキー (例: "Alt+Space", "Ctrl+Space", "Muhenkan")
 hotkey = "Alt+Space"
 # 非表示状態での UI アイドルタイムアウト秒数 (0 で常駐)
 ui_idle_timeout_secs = 300
@@ -204,9 +322,13 @@ check_updates = true
 reset_ime_on_show = true
 # 一致がない場合に Web 検索候補を表示するかどうか
 web_fallback = true
+# フォールバック時の Web 検索 URL テンプレート ('{{query}}' が検索語に置換されます)
+default_web_url = "https://www.google.com/search?q={{query}}"
+# 外観テーマ ("dark" | "light" | "system")
+theme = "dark"
 # マルチモニター表示位置 ("cursor" | "active_window" | "primary")
 monitor_policy = "cursor"
-# 追加スキャン対象フォルダ (例: ['C:\Tools'])
+# 追加スキャン対象フォルダ (例: ['C:\Tools', '%USERPROFILE%\scoop\shims'])
 extra_scan_dirs = []
 # 除外ルール ('*' ワイルドカード・部分一致)
 excluded_apps = []
@@ -215,6 +337,11 @@ pinned_apps = []
 
 # 短縮エイリアス (例: wt = "Windows Terminal")
 [aliases]
+
+# カスタム Web 検索・クイックリンク ('{{query}}' ありで検索、なしで固定 URL/URI 起動)
+# 例: cr = "https://crates.io/search?q={{query}}"
+# 例: display = "ms-settings:display"
+[web_engines]
 "#
     )
 }
@@ -249,8 +376,7 @@ pub fn save_default_config_if_missing(path: &Path) -> Result<(), CoreError> {
     save_default_config_if_missing_with_autostart(path, false).map(|_| ())
 }
 
-/// Checks whether `name` or `path` matches any exclusion rule (case-insensitive
-/// substring match, or `*` wildcard glob matching).
+/// Checks whether `name` or `path` matches any exclusion rule.
 pub fn matches_exclusion_rule(name: &str, path: Option<&Path>, rules: &[String]) -> bool {
     if rules.is_empty() {
         return false;
@@ -263,8 +389,7 @@ pub fn matches_exclusion_rule(name: &str, path: Option<&Path>, rules: &[String])
         .trim_end_matches('/')
         .rsplit('/')
         .next()
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
 
     for raw in rules {
         let rule = raw.trim();
@@ -272,50 +397,70 @@ pub fn matches_exclusion_rule(name: &str, path: Option<&Path>, rules: &[String])
             continue;
         }
         let rule_lower = rule.to_lowercase();
-        let rule_path = rule_lower.replace('\\', "/");
         if rule_lower.contains('*') {
-            if wildcard_match(&rule_lower, &name_lower)
-                || (!path_norm_lower.is_empty() && wildcard_match(&rule_path, &path_norm_lower))
-                || (!path_base_lower.is_empty() && wildcard_match(&rule_path, &path_base_lower))
-            {
+            if wildcard_match(&rule_lower, &name_lower) {
                 return true;
             }
-        } else if name_lower.contains(&rule_lower)
-            || (!path_norm_lower.is_empty() && path_norm_lower.contains(&rule_path))
-        {
+            if !path_norm_lower.is_empty() {
+                let rule_path = if rule_lower.contains('\\') {
+                    std::borrow::Cow::Owned(rule_lower.replace('\\', "/"))
+                } else {
+                    std::borrow::Cow::Borrowed(rule_lower.as_str())
+                };
+                if wildcard_match(&rule_path, &path_norm_lower)
+                    || (!path_base_lower.is_empty() && wildcard_match(&rule_path, path_base_lower))
+                {
+                    return true;
+                }
+            }
+        } else if name_lower.contains(&rule_lower) {
             return true;
+        } else if !path_norm_lower.is_empty() {
+            let rule_path = if rule_lower.contains('\\') {
+                std::borrow::Cow::Owned(rule_lower.replace('\\', "/"))
+            } else {
+                std::borrow::Cow::Borrowed(rule_lower.as_str())
+            };
+            if path_norm_lower.contains(rule_path.as_ref()) {
+                return true;
+            }
         }
     }
     false
 }
 
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = text.chars().collect();
-    let (mut p, mut t) = (0usize, 0usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0usize;
+/// Zero-allocation wildcard glob matcher supporting `*` across UTF-8 strings.
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let mut p_idx = 0usize;
+    let mut t_idx = 0usize;
+    let mut star_p_idx: Option<usize> = None;
+    let mut match_t_idx = 0usize;
 
-    while t < txt.len() {
-        if p < pat.len() && pat[p] == txt[t] {
-            p += 1;
-            t += 1;
-        } else if p < pat.len() && pat[p] == '*' {
-            star_idx = Some(p);
-            match_idx = t;
-            p += 1;
-        } else if let Some(si) = star_idx {
-            p = si + 1;
-            match_idx += 1;
-            t = match_idx;
+    while t_idx < text.len() {
+        let p_ch = pattern[p_idx..].chars().next();
+        let t_ch = text[t_idx..].chars().next().unwrap();
+
+        if p_ch == Some('*') {
+            star_p_idx = Some(p_idx);
+            p_idx += 1;
+            match_t_idx = t_idx;
+        } else if p_ch == Some(t_ch) {
+            p_idx += t_ch.len_utf8();
+            t_idx += t_ch.len_utf8();
+        } else if let Some(sp) = star_p_idx {
+            p_idx = sp + 1;
+            let skip_ch = text[match_t_idx..].chars().next().unwrap();
+            match_t_idx += skip_ch.len_utf8();
+            t_idx = match_t_idx;
         } else {
             return false;
         }
     }
-    while p < pat.len() && pat[p] == '*' {
-        p += 1;
+
+    while pattern[p_idx..].starts_with('*') {
+        p_idx += 1;
     }
-    p == pat.len()
+    p_idx == pattern.len()
 }
 
 #[cfg(test)]
@@ -332,9 +477,47 @@ mod tests {
         assert_eq!(cfg.max_results, 10);
         assert!(!cfg.autostart);
         assert!(cfg.check_updates);
+        assert_eq!(cfg.theme, ThemePreference::Dark);
+        assert_eq!(cfg.default_web_url, DEFAULT_WEB_SEARCH_URL);
+        assert!(cfg.web_engines.is_empty());
 
         let rendered = render_default_config_template(false);
         assert!(rendered.contains("check_updates = true"));
+        assert!(rendered.contains("[web_engines]"));
+    }
+
+    #[test]
+    fn env_var_expansion_and_web_engines_sanitize() {
+        std::env::set_var("KASUMI_TEST_DIR_ENV", "/opt/kasumi_apps");
+        assert_eq!(
+            expand_env_vars("%KASUMI_TEST_DIR_ENV%/bin"),
+            "/opt/kasumi_apps/bin"
+        );
+        assert_eq!(
+            expand_env_vars("%kasumi_test_dir_env%/bin"),
+            "/opt/kasumi_apps/bin"
+        );
+        assert_eq!(expand_env_vars("%UNSET_KASUMI_XYZ%/a"), "%UNSET_KASUMI_XYZ%/a");
+
+        let mut cfg: Config = toml::from_str(
+            r#"
+            theme = "system"
+            extra_scan_dirs = ["%KASUMI_TEST_DIR_ENV%/tools"]
+            [web_engines]
+            " CR " = " https://crates.io/search?q={query} "
+            "#,
+        )
+        .unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.theme, ThemePreference::System);
+        assert_eq!(
+            cfg.web_engines.get("cr").map(String::as_str),
+            Some("https://crates.io/search?q={query}")
+        );
+        assert_eq!(
+            cfg.expanded_extra_scan_dirs(),
+            vec![PathBuf::from("/opt/kasumi_apps/tools")]
+        );
     }
 
     #[test]
@@ -361,15 +544,11 @@ mod tests {
         let path = dir.join("config.toml");
         let _ = fs::remove_dir_all(&dir);
 
-        // Missing file returns defaults
         let loaded = load_config(Some(&path)).unwrap();
         assert_eq!(loaded, Config::default());
 
-        // Save default if missing
         save_default_config_if_missing(&path).unwrap();
         assert!(path.exists());
-
-        // Second call is a no-op
         save_default_config_if_missing(&path).unwrap();
 
         let reloaded = load_config(Some(&path)).unwrap();
@@ -390,6 +569,7 @@ mod tests {
                 (" wt ".to_string(), " Terminal ".to_string()),
                 ("".to_string(), "Bad".to_string()),
             ]),
+            default_web_url: "   ".to_string(),
             max_results: 0,
             autostart: false,
             ..Config::default()
@@ -399,6 +579,7 @@ mod tests {
         assert_eq!(cfg.aliases.get("wt").map(String::as_str), Some("Terminal"));
         assert_eq!(cfg.aliases.len(), 1);
         assert_eq!(cfg.hotkey, DEFAULT_HOTKEY);
+        assert_eq!(cfg.default_web_url, DEFAULT_WEB_SEARCH_URL);
         assert_eq!(cfg.max_results, DEFAULT_MAX_RESULTS);
         assert_eq!(cfg.extra_scan_dirs, vec![PathBuf::from("/apps")]);
         assert_eq!(cfg.excluded_apps, vec!["Notepad".to_string()]);

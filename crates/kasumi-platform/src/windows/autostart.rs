@@ -4,9 +4,8 @@ use std::path::Path;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 use crate::error::PlatformError;
@@ -151,44 +150,57 @@ impl AutostartManager for WindowsAutostartManager {
         }
     }
 
-    fn is_enabled(&self) -> Result<bool, PlatformError> {
-        let mut hkey = HKEY::default();
-        let status = unsafe {
-            RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_QUERY_VALUE, &mut hkey)
-        };
-        if status == ERROR_FILE_NOT_FOUND {
+    fn is_enabled(&self) -> Result<bool, crate::error::PlatformError> {
+        registered_matches_current_exe()
+    }
+}
+
+
+fn registered_matches_current_exe() -> Result<bool, crate::error::PlatformError> {
+    use std::ffi::c_void;
+    use windows::core::w;
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
+    };
+
+    let Ok(current_exe) = std::env::current_exe() else {
+        return Ok(false);
+    };
+    let expected_exe_lower = current_exe.to_string_lossy().to_lowercase();
+
+    unsafe {
+        let mut byte_len: u32 = 0;
+        let query_size = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            w!("Kasumi"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        );
+        if query_size == ERROR_FILE_NOT_FOUND {
             return Ok(false);
         }
-        if status != ERROR_SUCCESS {
-            return Err(PlatformError::Os(format!(
-                "RegOpenKeyExW failed with error code {}",
-                status.0
-            )));
-        }
-        let _guard = RegKeyGuard(hkey);
-
-        let mut value_type = REG_VALUE_TYPE::default();
-        let mut data_len: u32 = 0;
-        let status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                VALUE_NAME,
-                None,
-                Some(&mut value_type),
-                None,
-                Some(&mut data_len),
-            )
-        };
-        if status == ERROR_FILE_NOT_FOUND {
+        if query_size.is_err() || byte_len <= 2 {
             return Ok(false);
         }
-        if status != ERROR_SUCCESS {
-            return Err(PlatformError::Os(format!(
-                "RegQueryValueExW failed with error code {}",
-                status.0
-            )));
+        let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            w!("Kasumi"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            Some(&mut byte_len),
+        );
+        if status.is_err() {
+            return Ok(false);
         }
-
-        Ok(value_type == REG_SZ && data_len > 2)
+        let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let reg_val = String::from_utf16_lossy(&buf[..nul_pos]).to_lowercase();
+        Ok(reg_val.contains(&expected_exe_lower))
     }
 }

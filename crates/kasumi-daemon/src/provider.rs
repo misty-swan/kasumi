@@ -31,7 +31,7 @@ struct AppSearchConfig {
 pub struct AppProvider {
     apps: RwLock<Arc<Vec<AppEntry>>>,
     usage: RwLock<Arc<HashMap<String, UsageRecord>>>,
-    query_affinity: RwLock<Arc<HashMap<String, Vec<QueryAffinityRecord>>>>,
+    query_affinity: RwLock<Arc<BTreeMap<String, Vec<QueryAffinityRecord>>>>,
     search_config: RwLock<Arc<AppSearchConfig>>,
     rescan_tx: RwLock<Option<mpsc::Sender<()>>>,
     engine: Mutex<SearchEngine>,
@@ -52,7 +52,7 @@ impl AppProvider {
         Self {
             apps: RwLock::new(Arc::new(apps)),
             usage: RwLock::new(Arc::new(usage)),
-            query_affinity: RwLock::new(Arc::new(HashMap::new())),
+            query_affinity: RwLock::new(Arc::new(BTreeMap::new())),
             search_config: RwLock::new(Arc::new(AppSearchConfig::default())),
             rescan_tx: RwLock::new(None),
             engine: Mutex::new(SearchEngine::new()),
@@ -63,7 +63,7 @@ impl AppProvider {
     }
 
     /// SQLite からロードした Query-Item Affinity 履歴をセットする。
-    pub fn set_query_affinity(&self, affinity: HashMap<String, Vec<QueryAffinityRecord>>) {
+    pub fn set_query_affinity(&self, affinity: BTreeMap<String, Vec<QueryAffinityRecord>>) {
         let mut guard = self.query_affinity.write().unwrap_or_else(|e| e.into_inner());
         *guard = Arc::new(affinity);
     }
@@ -154,8 +154,7 @@ impl AppProvider {
                     .or_insert_with(|| UsageRecord {
                         item_id: item_id.to_string(),
                         launch_count: 0,
-                        last_used_at: now_unix,
-                    });
+                        last_used_at: now_unix, ewma_milli: 0 });
                 entry.launch_count = entry.launch_count.saturating_add(1);
                 entry.last_used_at = now_unix;
             }
@@ -208,8 +207,7 @@ impl AppProvider {
                             norm_query: key,
                             item_id: item_id.to_string(),
                             select_count: 1,
-                            last_used_at: now_unix,
-                        });
+                            last_used_at: now_unix, ewma_milli: 0 });
                     }
                     list.sort_by(|a, b| {
                         b.select_count
@@ -381,6 +379,14 @@ impl Provider for CalcProvider {
                     id: "copy".to_string(),
                     label: "結果をコピー".to_string(),
                 },
+                    Action {
+                        id: "copy_formatted".to_string(),
+                        label: "表示形式でコピー".to_string(),
+                    },
+                    Action {
+                        id: "continue_calc".to_string(),
+                        label: "この値で計算を続ける".to_string(),
+                    },
                 Action {
                     id: "update_query".to_string(),
                     label: "計算を続ける".to_string(),
@@ -430,11 +436,15 @@ fn current_unix_timestamp() -> i64 {
 }
 
 const RECOGNIZED_TLDS: &[&str] = &[
+    "local", "lan", "internal", "home", "corp", "tokyo", "jp",
     "com", "jp", "org", "net", "io", "dev", "app", "co", "edu", "gov", "me", "ai", "tv", "info",
     "biz", "xyz", "tech", "cloud", "gg", "sh", "rs", "uk", "de", "fr", "ca", "au", "us",
 ];
 
 fn detect_direct_url(trimmed: &str) -> Option<String> {
+    if let Some(u) = detect_lan_or_localhost_url(trimmed) {
+        return Some(u);
+    }
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return None;
     }
@@ -505,18 +515,32 @@ fn detect_prefix_search(trimmed: &str) -> Option<(&'static str, String, String)>
 pub struct WebProvider {
     launcher: Arc<dyn AppLauncher>,
     web_fallback: Arc<AtomicBool>,
+
+    custom_engines: std::sync::RwLock<(std::collections::BTreeMap<String, String>, String)>,
 }
 
 impl WebProvider {
     pub fn new(launcher: Arc<dyn AppLauncher>, web_fallback: Arc<AtomicBool>) -> Self {
         Self {
             launcher,
+            custom_engines: std::sync::RwLock::new((std::collections::BTreeMap::new(), kasumi_core::DEFAULT_WEB_SEARCH_URL.to_string())),
             web_fallback,
         }
     }
 
     pub fn set_web_fallback(&self, enabled: bool) {
         self.web_fallback.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Updates custom `[web_engines]` and `default_web_url` from hot-reloaded `Config`.
+    pub fn update_web_settings(
+        &self,
+        engines: std::collections::BTreeMap<String, String>,
+        default_url: String,
+    ) {
+        if let Ok(mut guard) = self.custom_engines.write() {
+            *guard = (engines, default_url);
+        }
     }
 }
 
@@ -526,6 +550,13 @@ impl Provider for WebProvider {
     }
 
     fn search(&self, query: &str, _ctx: &SearchContext) -> Vec<SearchItem> {
+        if let Ok(guard) = self.custom_engines.read() {
+            if !guard.0.is_empty() {
+                if let Some(item) = match_custom_web_engine(query, &guard.0) {
+                    return vec![item];
+                }
+            }
+        }
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Vec::new();
@@ -579,7 +610,9 @@ impl Provider for WebProvider {
             && !trimmed.starts_with('=')
             && !trimmed.starts_with('＝')
         {
-            let url = format!("https://www.google.com/search?q={}", percent_encode(trimmed));
+            let tpl = self.custom_engines.read().map(|g| g.1.clone()).unwrap_or_else(|_| kasumi_core::DEFAULT_WEB_SEARCH_URL.to_string());
+            let enc = percent_encode(trimmed);
+            let url = if tpl.contains("{query}") { tpl.replace("{query}", &enc) } else { format!("{tpl}{enc}") };
             return vec![SearchItem {
                 id: format!("web:url:{url}"),
                 provider_id: "web".to_string(),
@@ -1233,4 +1266,100 @@ mod tests {
             &["https://github.com/misty-swan/kasumi/releases/tag/v0.3.0".to_string()]
         );
     }
+}
+
+
+fn detect_lan_or_localhost_url(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let host_port = trimmed.split('/').next().unwrap_or("");
+    let (host, port_str) = host_port.split_once(':')?;
+    let _port: u16 = port_str.parse().ok()?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(format!("http://{trimmed}"));
+    }
+    let octets: Vec<&str> = host.split('.').collect();
+    if octets.len() == 4 && octets.iter().all(|o| o.parse::<u8>().is_ok()) {
+        return Some(format!("http://{trimmed}"));
+    }
+    if !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return Some(format!("http://{trimmed}"));
+    }
+    None
+}
+
+
+fn encode_uri_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 3);
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn match_custom_web_engine(
+    query: &str,
+    engines: &std::collections::BTreeMap<String, String>,
+) -> Option<SearchItem> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean = trimmed.strip_prefix('>').map(str::trim).unwrap_or(trimmed);
+    // 1. `<prefix> <terms>` for `{query}` search templates
+    if let Some((prefix, rest)) = clean.split_once(char::is_whitespace) {
+        let key = prefix.trim().to_lowercase();
+        let terms = rest.trim();
+        if !terms.is_empty() {
+            if let Some(tpl) = engines.get(&key) {
+                if tpl.contains("{query}") {
+                    let target_url = tpl.replace("{query}", &encode_uri_query_component(terms));
+                    return Some(SearchItem {
+                        id: format!("web:{target_url}"),
+                        provider_id: "web".to_string(),
+                        title: format!("{key}: 「{terms}」を検索"),
+                        subtitle: Some(target_url),
+                        icon: None,
+                        score: u32::MAX - 25,
+                        actions: vec![Action {
+                            id: ACTION_LAUNCH.to_string(),
+                            label: "ブラウザで開く".to_string(),
+                        }],
+                    });
+                }
+            }
+        }
+    }
+    // 2. Fixed quicklink (without `{query}`) on exact key match
+    let key_exact = clean.to_lowercase();
+    if let Some(target) = engines.get(&key_exact) {
+        if !target.contains("{query}") {
+            return Some(SearchItem {
+                id: format!("web:{target}"),
+                provider_id: "web".to_string(),
+                title: format!("クイックリンク: {key_exact}"),
+                subtitle: Some(target.clone()),
+                icon: None,
+                score: u32::MAX - 26,
+                actions: vec![Action {
+                    id: ACTION_LAUNCH.to_string(),
+                    label: "開く".to_string(),
+                }],
+            });
+        }
+    }
+    None
 }

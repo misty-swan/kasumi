@@ -7,17 +7,19 @@ use std::path::Path;
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 
 use crate::config::matches_exclusion_rule;
+#[allow(unused_imports)]
 use crate::frecency::{frecency_bonus, frecency_empty_score, query_affinity_bonus};
 use crate::model::{
     Action, AppEntry, AppSource, IconRef, QueryAffinityRecord, SearchContext, SearchItem,
     UsageRecord, ACTION_COPY_PATH, ACTION_LAUNCH, ACTION_LAUNCH_ELEVATED, ACTION_OPEN_DIR,
 };
-use crate::romaji::{builtin_japanese_synonyms, romaji_to_hiragana};
+use crate::romaji::{builtin_japanese_synonyms, romaji_to_hiragana, romaji_to_hiragana_exact_n};
 
 /// 完全一致（大文字小文字無視）時の加算ボーナス。
 const EXACT_MATCH_BONUS: u32 = 120;
 /// 単語境界・CamelCase 頭文字（Acronym）一致時の加算ボーナス。
 const ACRONYM_MATCH_BONUS: u32 = 75;
+const ACRONYM_MATCH_BONUS_SHORT: u32 = 45;
 /// 前方一致（大文字小文字無視）時の加算ボーナス。
 const PREFIX_MATCH_BONUS: u32 = 60;
 /// エイリアス完全一致時の加算ボーナス。
@@ -40,7 +42,7 @@ pub fn normalize_query_key(input: &str) -> String {
 /// 検索時の拡張オプション（Query-Item Affinity・エイリアス・ピン留め・除外ルール）。
 #[derive(Default, Clone, Copy)]
 pub struct SearchOptions<'a> {
-    pub query_affinity: Option<&'a HashMap<String, Vec<QueryAffinityRecord>>>,
+    pub query_affinity: Option<&'a BTreeMap<String, Vec<QueryAffinityRecord>>>,
     pub aliases: Option<&'a BTreeMap<String, String>>,
     pub pinned_apps: &'a [String],
     pub excluded_apps: &'a [String],
@@ -51,6 +53,7 @@ pub struct SearchEngine {
     matcher: Matcher,
     needle_buf: Vec<char>,
     romaji_needle_buf: Vec<char>,
+    romaji_exact_needle_buf: Vec<char>,
     haystack_buf: Vec<char>,
     needle_norm_buf: String,
     haystack_norm_buf: String,
@@ -65,13 +68,15 @@ impl Default for SearchEngine {
 struct PreparedToken {
     norm: String,
     romaji: Option<String>,
+    romaji_exact_n: Option<String>,
 }
 
 impl PreparedToken {
     fn from_normalized(norm_str: &str) -> Self {
         Self {
             norm: norm_str.to_string(),
-            romaji: romaji_to_hiragana(norm_str),
+            romaji: romaji_to_hiragana(norm_str).map(|s| normalize_prolonged_vowels(&s)),
+            romaji_exact_n: romaji_to_hiragana_exact_n(norm_str).map(|s| normalize_prolonged_vowels(&s)),
         }
     }
 }
@@ -108,6 +113,7 @@ impl SearchEngine {
             matcher: Matcher::new(NucleoConfig::DEFAULT),
             needle_buf: Vec::with_capacity(64),
             romaji_needle_buf: Vec::with_capacity(64),
+            romaji_exact_needle_buf: Vec::with_capacity(64),
             haystack_buf: Vec::with_capacity(128),
             needle_norm_buf: String::with_capacity(64),
             haystack_norm_buf: String::with_capacity(128),
@@ -129,7 +135,7 @@ impl SearchEngine {
         now_unix: i64,
     ) -> Option<u32> {
         let bonus = usage.map_or(0, |u| {
-            frecency_bonus(u.launch_count, u.last_used_at, now_unix)
+            crate::frecency::frecency_bonus_record(u, now_unix)
         });
         let Some(pq) = PreparedQuery::parse(query.trim(), &mut self.needle_norm_buf) else {
             return Some(bonus);
@@ -228,7 +234,7 @@ impl SearchEngine {
                 u32::MAX - (idx as u32).min(u32::MAX / 4)
             } else {
                 usage_map.get(&app.id).map_or(0, |u| {
-                    frecency_empty_score(u.launch_count, u.last_used_at, now_unix)
+                    crate::frecency::frecency_empty_score_record(u, now_unix)
                 })
             };
             out.push((score, app));
@@ -262,7 +268,7 @@ impl SearchEngine {
             };
             if let Some(base_score) = base {
                 let frec = usage_map.get(&app.id).map_or(0, |u| {
-                    frecency_bonus(u.launch_count, u.last_used_at, ctx.now_unix)
+                    crate::frecency::frecency_bonus_record(u, ctx.now_unix)
                 });
                 let aff = affinity_bonuses.get(app.id.as_str()).copied().unwrap_or(0);
                 results.push((base_score.saturating_add(frec).saturating_add(aff), app));
@@ -312,6 +318,13 @@ impl SearchEngine {
             .romaji
             .as_deref()
             .map(|r| (r, Utf32Str::new(r, &mut self.romaji_needle_buf)));
+        self.romaji_exact_needle_buf.clear();
+        let romaji_exact = tok
+            .romaji_exact_n
+            .as_deref()
+            .filter(|r| Some(*r) != tok.romaji.as_deref())
+            .map(|r| (r, Utf32Str::new(r, &mut self.romaji_exact_needle_buf)));
+        let romaji_alts = [romaji, romaji_exact];
 
         let mut best: Option<u32> = None;
         let exec_name = app.exec_path.as_deref().and_then(extract_exec_file_name);
@@ -324,7 +337,7 @@ impl SearchEngine {
             &app.name,
             &tok.norm,
             needle,
-            romaji,
+            &romaji_alts,
             NAME_FIELD_BONUS,
             &mut best,
         );
@@ -336,7 +349,7 @@ impl SearchEngine {
                 alt,
                 &tok.norm,
                 needle,
-                romaji,
+                &romaji_alts,
                 ALT_NAME_FIELD_BONUS,
                 &mut best,
             );
@@ -349,7 +362,7 @@ impl SearchEngine {
                 syn,
                 &tok.norm,
                 needle,
-                romaji,
+                &romaji_alts,
                 ALT_NAME_FIELD_BONUS,
                 &mut best,
             );
@@ -362,7 +375,7 @@ impl SearchEngine {
                 ef,
                 &tok.norm,
                 needle,
-                romaji,
+                &romaji_alts,
                 EXEC_NAME_FIELD_BONUS,
                 &mut best,
             );
@@ -379,7 +392,7 @@ fn update_best_field_score(
     raw_text: &str,
     norm_query: &str,
     needle: Utf32Str<'_>,
-    romaji: Option<(&str, Utf32Str<'_>)>,
+    romaji_alts: &[Option<(&str, Utf32Str<'_>)>],
     field_bonus: u32,
     best: &mut Option<u32>,
 ) {
@@ -391,12 +404,18 @@ fn update_best_field_score(
     let haystack = Utf32Str::new(norm_text, haystack_buf);
     if let Some(raw_score) = matcher.fuzzy_match(haystack, needle) {
         let (is_exact, is_prefix) = eq_or_starts_with_ignore_case(norm_text, norm_query);
-        let mb = if is_exact { EXACT_MATCH_BONUS } else if acronym_matches(text, norm_query) { ACRONYM_MATCH_BONUS } else if is_prefix { PREFIX_MATCH_BONUS } else { 0 };
+        let acr = if acronym_matches(text, norm_query) {
+            if norm_query.chars().count() <= 2 { ACRONYM_MATCH_BONUS_SHORT } else { ACRONYM_MATCH_BONUS }
+        } else {
+            0
+        };
+        let pre = if is_prefix { PREFIX_MATCH_BONUS } else { 0 };
+        let mb = if is_exact { EXACT_MATCH_BONUS } else { acr.max(pre) };
         let total = u32::from(raw_score).saturating_add(mb).saturating_add(field_bonus);
         *best = Some(best.map_or(total, |prev| prev.max(total)));
     }
     if !norm_text.is_ascii() {
-        if let Some((rs, rn)) = romaji {
+        for &(rs, rn) in romaji_alts.iter().flatten() {
             if let Some(raw_score) = matcher.fuzzy_match(haystack, rn) {
                 let (ex, pr) = eq_or_starts_with_ignore_case(norm_text, rs);
                 let mb = if ex { EXACT_MATCH_BONUS } else if pr { PREFIX_MATCH_BONUS } else { 0 };
@@ -431,20 +450,30 @@ fn best_alias_for_app(app: &AppEntry, aliases: &[(String, u32, u32)], buf: &mut 
     best
 }
 
-fn build_affinity_bonuses<'a>(qa: Option<&'a HashMap<String, Vec<QueryAffinityRecord>>>, norm_q: &str, now: i64) -> HashMap<&'a str, u32> {
-    let Some(map) = qa else { return HashMap::new() };
-    let qk: String = norm_q.to_lowercase().chars().take(32).collect();
-    if qk.is_empty() { return HashMap::new(); }
-    let mut out: HashMap<&'a str, u32> = HashMap::new();
-    for (sq, recs) in map {
-        let ex = sq == &qk;
-        if !ex && !(sq.len() > qk.len() && sq.starts_with(&qk)) { continue; }
-        for r in recs {
-            let b = query_affinity_bonus(r.select_count, r.last_used_at, now, ex);
-            if b > 0 { let e = out.entry(r.item_id.as_str()).or_insert(0); if b > *e { *e = b; } }
+fn build_affinity_bonuses<'a>(qa: Option<&'a BTreeMap<String, Vec<QueryAffinityRecord>>>, norm_q: &str, now: i64) -> HashMap<&'a str, u32> {
+    let mut bonuses = HashMap::new();
+    let Some(aff_map) = qa else { return bonuses; };
+    let qk = norm_q.to_lowercase();
+    if qk.is_empty() {
+        return bonuses;
+    }
+    let qk_len = qk.chars().count();
+    for (sq, records) in aff_map.range(qk.clone()..) {
+        if !sq.starts_with(&qk) {
+            break;
+        }
+        let sq_len = sq.chars().count();
+        for rec in records {
+            let b = crate::frecency::query_affinity_bonus_record(rec, now, qk_len, sq_len);
+            if b > 0 {
+                let entry = bonuses.entry(rec.item_id.as_str()).or_insert(0u32);
+                if b > *entry {
+                    *entry = b;
+                }
+            }
         }
     }
-    out
+    bonuses
 }
 
 fn acronym_matches(raw_text: &str, query: &str) -> bool {
@@ -487,13 +516,23 @@ pub fn compute_highlight_char_mask(title: &str, query: &str) -> Vec<bool> {
             '\u{FF66}'..='\u{FF9F}' => {
                 let (m, used) = halfwidth_kana_to_hiragana(c, tc.get(i + 1).copied());
                 let end = if used { i + 2 } else { i + 1 };
-                nc.push(m); rg.push((i, end)); i = end; continue;
+                let out_c = if m == 'ー' { prolonged_vowel_for(nc.last().copied()).unwrap_or('ー') } else { m };
+                nc.push(out_c); rg.push((i, end)); i = end; continue;
+            }
+            'ー' => {
+                nc.push(prolonged_vowel_for(nc.last().copied()).unwrap_or('ー'));
+                rg.push((i, i + 1));
             }
             _ => { nc.push(c.to_lowercase().next().unwrap_or(c)); rg.push((i, i + 1)); }
         }
         i += 1;
     }
-    let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    thread_local! {
+        static HIGHLIGHT_MATCHER: std::cell::RefCell<Matcher> = std::cell::RefCell::new(Matcher::new(NucleoConfig::DEFAULT));
+    }
+    HIGHLIGHT_MATCHER.with(|cell| {
+        let mut matcher_borrow = cell.borrow_mut();
+        let matcher = &mut *matcher_borrow;
     let hs: String = nc.iter().collect();
     let (mut hb, mut nb, mut idxs, mut qb) = (Vec::new(), Vec::new(), Vec::new(), String::new());
     let hay = Utf32Str::new(&hs, &mut hb);
@@ -501,12 +540,18 @@ pub fn compute_highlight_char_mask(title: &str, query: &str) -> Vec<bool> {
     for tok in nq.split_whitespace() {
         if tok.is_empty() { continue; }
         nb.clear(); idxs.clear();
-        let hit = if matcher.fuzzy_indices(hay, Utf32Str::new(tok, &mut nb), &mut idxs).is_some() { true }
-        else if let Some(h) = romaji_to_hiragana(tok) { nb.clear(); idxs.clear(); matcher.fuzzy_indices(hay, Utf32Str::new(&h, &mut nb), &mut idxs).is_some() }
-        else { false };
+        let mut try_str = |pat: &str| -> bool {
+            nb.clear();
+            idxs.clear();
+            matcher.fuzzy_indices(hay, Utf32Str::new(pat, &mut nb), &mut idxs).is_some()
+        };
+        let hit = try_str(tok)
+            || romaji_to_hiragana_exact_n(tok).map(|s| normalize_prolonged_vowels(&s)).as_deref().is_some_and(&mut try_str)
+            || romaji_to_hiragana(tok).map(|s| normalize_prolonged_vowels(&s)).as_deref().is_some_and(&mut try_str);
         if hit { for &ni in &idxs { if let Some(&(s, e)) = rg.get(ni as usize) { for m in &mut mask[s..e] { *m = true; } } } }
     }
     mask
+    })
 }
 
 fn is_app_excluded(app: &AppEntry, excluded: &[String]) -> bool {
@@ -566,13 +611,38 @@ fn normalize_for_search<'a>(input: &'a str, buf: &'a mut String) -> &'a str {
                 if consumed_mark {
                     chars.next();
                 }
-                buf.push(mapped);
+                if mapped == 'ー' {
+                    buf.push(prolonged_vowel_for(buf.chars().next_back()).unwrap_or('ー'));
+                } else {
+                    buf.push(mapped);
+                }
+            }
+            'ー' => {
+                buf.push(prolonged_vowel_for(buf.chars().next_back()).unwrap_or('ー'));
             }
             _ => buf.push(c),
         }
     }
 
     buf.trim()
+}
+
+
+fn prolonged_vowel_for(prev: Option<char>) -> Option<char> {
+    let c = prev?;
+    if "あかさたなはまやらわアカサタナハマヤラワがざだばぱガザダバパぁゃゎァャヮ".contains(c) {
+        Some('あ')
+    } else if "いきしちにひみりイキシチニヒミリぎじぢびぴギジヂビピぃィ".contains(c) {
+        Some('い')
+    } else if "うくすつぬふむゆるウクスツヌフムユルぐずづぶぷゔグズヅブプヴぅゅゥュ".contains(c) {
+        Some('う')
+    } else if "えけせてねへめれエケセテネヘメレげぜでべぺゲゼデベペぇェ".contains(c) {
+        Some('え')
+    } else if "おこそとのほもよろをオコソトノホモヨロヲごぞどぼぽゴゾドボポぉょォョ".contains(c) {
+        Some('お')
+    } else {
+        None
+    }
 }
 
 /// 半角カタカナ1文字（および後続の半角濁点 `ﾞ` / 半濁点 `ﾟ`）をひらがなへ変換する。
@@ -931,8 +1001,7 @@ mod tests {
             UsageRecord {
                 item_id: "app_b".to_string(),
                 launch_count: 10,
-                last_used_at: NOW - 60,
-            },
+                last_used_at: NOW - 60, ewma_milli: 0 },
         );
 
         let results = engine.search_apps("browser", &apps, &usage, &ctx(10), Path::new("/icons"));
@@ -958,16 +1027,14 @@ mod tests {
             UsageRecord {
                 item_id: "z".to_string(),
                 launch_count: 3,
-                last_used_at: NOW - 10,
-            },
+                last_used_at: NOW - 10, ewma_milli: 0 },
         );
         usage.insert(
             "m".to_string(),
             UsageRecord {
                 item_id: "m".to_string(),
                 launch_count: 1,
-                last_used_at: NOW - 10,
-            },
+                last_used_at: NOW - 10, ewma_milli: 0 },
         );
 
         let results = engine.search_apps("   ", &apps, &usage, &ctx(3), Path::new("/icons"));
@@ -1098,8 +1165,7 @@ mod tests {
                     UsageRecord {
                         item_id: id,
                         launch_count: (i as u64 % 20) + 1,
-                        last_used_at: NOW - (i as i64 * 1_000),
-                    },
+                        last_used_at: NOW - (i as i64 * 1_000), ewma_milli: 0 },
                 );
             }
         }
@@ -1203,8 +1269,8 @@ mod tests {
         assert_eq!(engine.search_apps("code", &apps, &HashMap::new(), &ctx(5), Path::new("/i"))[0].id, "vscode");
 
         let aliases = BTreeMap::from([("ed".to_string(), "メモ帳".to_string())]);
-        let mut qa = HashMap::new();
-        qa.insert("c".to_string(), vec![QueryAffinityRecord { norm_query: "c".to_string(), item_id: "vscode".to_string(), select_count: 5, last_used_at: NOW }]);
+        let mut qa = BTreeMap::new();
+        qa.insert("c".to_string(), vec![QueryAffinityRecord { norm_query: "c".to_string(), item_id: "vscode".to_string(), select_count: 5, last_used_at: NOW, ewma_milli: 0 }]);
         let pinned = vec!["ターミナル".to_string()];
         let excluded = vec!["uninstall".to_string()];
         let opts = SearchOptions { query_affinity: Some(&qa), aliases: Some(&aliases), pinned_apps: &pinned, excluded_apps: &excluded };
@@ -1220,5 +1286,59 @@ mod tests {
         assert!(mask[0] && mask[7] && mask[14]);
         let rmask = compute_highlight_char_mask("ターミナル", "ta-minaru");
         assert_eq!(rmask, vec![true, true, true, true, true]);
+    }
+}
+
+/// かな直後の長音符（`ー`）を 1 文字対 1 文字で対応する母音（あ・い・う・え・お）へ正規化する。
+/// 文字数が変化しないため、ハイライト用の文字インデックス対応が完全に維持される。
+pub fn normalize_prolonged_vowels(input: &str) -> String {
+    if !input.contains('ー') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut prev_vowel: Option<char> = None;
+    for ch in input.chars() {
+        if ch == 'ー' {
+            if let Some(v) = prev_vowel {
+                out.push(v);
+                // Keep prev_vowel so chained prolonged marks still map cleanly
+                continue;
+            }
+        }
+        prev_vowel = kana_trailing_vowel(ch);
+        out.push(ch);
+    }
+    out
+}
+
+fn kana_trailing_vowel(ch: char) -> Option<char> {
+    match ch {
+        'あ' | 'ぁ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ'
+        | 'ま' | 'や' | 'ゃ' | 'ら' | 'わ' | 'ゎ' => Some('あ'),
+        'い' | 'ぃ' | 'き' | 'ぎ' | 'し' | 'じ' | 'ち' | 'ぢ' | 'に' | 'ひ' | 'び' | 'ぴ'
+        | 'み' | 'り' | 'ゐ' => Some('い'),
+        'う' | 'ぅ' | 'ゔ' | 'く' | 'ぐ' | 'す' | 'ず' | 'つ' | 'づ' | 'ぬ' | 'ふ' | 'ぶ'
+        | 'ぷ' | 'む' | 'ゆ' | 'ゅ' | 'る' => Some('う'),
+        'え' | 'ぇ' | 'け' | 'げ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ' | 'ぺ'
+        | 'め' | 'れ' | 'ゑ' => Some('え'),
+        'お' | 'ぉ' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ'
+        | 'も' | 'よ' | 'ょ' | 'ろ' | 'を' => Some('お'),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod v04_search_tests {
+    use super::*;
+
+    #[test]
+    fn prolonged_vowel_normalization_preserves_char_count() {
+        assert_eq!(normalize_prolonged_vowels("めーる"), "めえる");
+        assert_eq!(normalize_prolonged_vowels("たーみなる"), "たあみなる");
+        assert_eq!(normalize_prolonged_vowels("こーど"), "こおど");
+        assert_eq!(
+            "たーみなる".chars().count(),
+            normalize_prolonged_vowels("たーみなる").chars().count()
+        );
     }
 }

@@ -191,3 +191,24 @@ pub fn default_updater() -> Arc<dyn Updater> {
         Arc::new(unix_stub::UnixStubUpdater::new())
     }
 }
+
+
+/// Cross-platform entry point to harden dynamic library search order on Windows.
+pub fn harden_process_security() {
+    #[cfg(windows)]
+    {
+        windows::harden_process_security();
+    }
+}
+
+/// Cross-platform helper waiting up to `timeout_ms` for `pid` to exit during `--wait-pid` handoff.
+pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
+    #[cfg(windows)]
+    {
+        windows::wait_for_process_exit(pid, timeout_ms);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, timeout_ms);
+    }
+}

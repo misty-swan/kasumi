@@ -197,32 +197,9 @@ fn https_get_bytes_with_headers(
     Ok(out)
 }
 
-fn escape_cmd_quoted_path(path: &Path) -> Result<String, PlatformError> {
-    let s = path.to_str().ok_or_else(|| {
-        PlatformError::Os(format!(
-            "path contains invalid UTF-8 and cannot be encoded in update script: {}",
-            path.display()
-        ))
-    })?;
-    if s.is_empty() || s.chars().any(|c| matches!(c, '"' | '\r' | '\n' | '\0')) {
-        return Err(PlatformError::Os(format!(
-            "unsafe characters in update path: {}",
-            path.display()
-        )));
-    }
-    let escaped = s.replace('%', "%%");
-    Ok(format!("\"{escaped}\""))
-}
 
-fn spawn_hidden_cmd_script(work_dir: &Path, script_filename: &str) -> Result<(), PlatformError> {
-    Command::new("cmd.exe")
-        .args(["/C", script_filename])
-        .current_dir(work_dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| PlatformError::Os(format!("failed to spawn update script: {e}")))
-}
+
+
 
 /// Windows implementation of [`Updater`] backed by native WinHTTP and SHA-256 verification.
 #[derive(Debug, Default)]
@@ -264,131 +241,137 @@ impl Updater for WindowsUpdater {
         release: &kasumi_core::ReleaseInfo,
         current_exe: &Path,
     ) -> Result<(), PlatformError> {
+        let user_agent = format!("Kasumi/{}", env!("CARGO_PKG_VERSION"));
         let install_dir = current_exe.parent().ok_or_else(|| {
-            PlatformError::Os(format!(
-                "cannot determine parent directory of {}",
-                current_exe.display()
-            ))
+            crate::error::PlatformError::Os(
+                "実行ファイルの親ディレクトリを取得できませんでした".to_string(),
+            )
         })?;
-        let quoted_install_dir = escape_cmd_quoted_path(install_dir)?;
-        let quoted_current_exe = escape_cmd_quoted_path(current_exe)?;
-
-        let (maj, min, pat) = kasumi_core::parse_semver(&release.version).ok_or_else(|| {
-            PlatformError::Os(format!("invalid release version: {}", release.version))
-        })?;
-        let clean_ver = format!("{maj}.{min}.{pat}");
 
         let checksums_url = release.checksums_url.as_deref().ok_or_else(|| {
-            PlatformError::Os("release does not provide SHA256SUMS.txt".to_string())
+            crate::error::PlatformError::Os(
+                "リリースに SHA256SUMS.txt が含まれていません".to_string(),
+            )
         })?;
-        if !checksums_url.starts_with(kasumi_core::ALLOWED_DOWNLOAD_URL_PREFIX) {
-            return Err(PlatformError::Os(format!(
-                "untrusted checksums URL: {checksums_url}"
-            )));
-        }
-
-        let user_agent = format!("Kasumi/{}", env!("CARGO_PKG_VERSION"));
         let checksums_bytes = https_get_bytes(checksums_url, &user_agent, MAX_CHECKSUMS_BYTES)?;
-        let checksums_text = std::str::from_utf8(&checksums_bytes).map_err(|e| {
-            PlatformError::Os(format!("SHA256SUMS.txt is not valid UTF-8: {e}"))
+        let checksums_text = String::from_utf8(checksums_bytes).map_err(|e| {
+            crate::error::PlatformError::Os(format!("SHA256SUMS.txt の UTF-8 解析に失敗: {e}"))
         })?;
+
+        let clean_ver: String = release
+            .version
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '.' | '-' | '_'))
+            .take(32)
+            .collect();
+        let work_dir = kasumi_core::updates_dir().join(format!(
+            "{}-{}",
+            if clean_ver.is_empty() { "latest" } else { &clean_ver },
+            std::process::id()
+        ));
 
         let is_installer = install_dir.join("unins000.exe").is_file();
-        let work_dir = std::env::temp_dir().join(format!("kasumi-update-{clean_ver}"));
-        if work_dir.exists() {
-            let _ = fs::remove_dir_all(&work_dir);
-        }
-        fs::create_dir_all(&work_dir)?;
-
         if is_installer {
             let installer_url = release.installer_url.as_deref().ok_or_else(|| {
-                PlatformError::Os("release does not provide installer asset".to_string())
+                crate::error::PlatformError::Os(
+                    "リリースにインストーラー (kasumi-setup-x86_64.exe) が含まれていません"
+                        .to_string(),
+                )
             })?;
-            if !installer_url.starts_with(kasumi_core::ALLOWED_DOWNLOAD_URL_PREFIX) {
-                return Err(PlatformError::Os(format!(
-                    "untrusted installer URL: {installer_url}"
-                )));
-            }
-            let expected_sha = kasumi_core::parse_sha256sums(
-                checksums_text,
+            let expected_hash = kasumi_core::parse_sha256sums(
+                &checksums_text,
                 kasumi_core::INSTALLER_ASSET_NAME,
             )
             .ok_or_else(|| {
-                PlatformError::Os("SHA256SUMS.txt is missing installer checksum".to_string())
+                crate::error::PlatformError::Os(
+                    "SHA256SUMS.txt にインストーラーのハッシュが見つかりません".to_string(),
+                )
             })?;
 
+            // Verify SHA-256 in memory BEFORE creating directories or writing bytes to disk.
             let installer_bytes = https_get_bytes(installer_url, &user_agent, MAX_ASSET_BYTES)?;
+            if !kasumi_core::verify_sha256(&installer_bytes, &expected_hash) {
+                return Err(crate::error::PlatformError::Os(
+                    "インストーラーの SHA-256 ハッシュ検証に失敗しました（ファイルは書き出されていません）"
+                        .to_string(),
+                ));
+            }
+
+            if work_dir.exists() {
+                let _ = fs::remove_dir_all(&work_dir);
+            }
+            fs::create_dir_all(&work_dir)?;
             let installer_path = work_dir.join(kasumi_core::INSTALLER_ASSET_NAME);
             fs::write(&installer_path, &installer_bytes)?;
 
-            if !kasumi_core::verify_sha256(&installer_bytes, &expected_sha) {
-                let _ = fs::remove_file(&installer_path);
-                return Err(PlatformError::Os(
-                    "SHA-256 verification failed for installer".to_string(),
-                ));
-            }
-
-            let quoted_installer = escape_cmd_quoted_path(&installer_path)?;
-            let script_name = "apply-installer-update.cmd";
-            let script_content = format!(
-                "@echo off\r\n\
-                 chcp 65001 >nul\r\n\
-                 cd /d {quoted_install_dir}\r\n\
-                 ping -n 2 127.0.0.1 >nul\r\n\
-                 {quoted_installer} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART && start \"\" {quoted_current_exe} --daemon\r\n"
-            );
-            fs::write(work_dir.join(script_name), script_content)?;
-            spawn_hidden_cmd_script(&work_dir, script_name)?;
+            Command::new(&installer_path)
+                .args([
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    "/CLOSEAPPLICATIONS",
+                ])
+                .current_dir(install_dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
             Ok(())
         } else {
             let zip_url = release.portable_zip_url.as_deref().ok_or_else(|| {
-                PlatformError::Os("release does not provide portable ZIP asset".to_string())
+                crate::error::PlatformError::Os(
+                    "リリースにポータブル版 ZIP が含まれていません".to_string(),
+                )
             })?;
-            if !zip_url.starts_with(kasumi_core::ALLOWED_DOWNLOAD_URL_PREFIX) {
-                return Err(PlatformError::Os(format!(
-                    "untrusted portable ZIP URL: {zip_url}"
-                )));
-            }
-            let expected_sha = kasumi_core::parse_sha256sums(
-                checksums_text,
+            let expected_hash = kasumi_core::parse_sha256sums(
+                &checksums_text,
                 kasumi_core::PORTABLE_ZIP_ASSET_NAME,
             )
             .ok_or_else(|| {
-                PlatformError::Os("SHA256SUMS.txt is missing portable ZIP checksum".to_string())
+                crate::error::PlatformError::Os(
+                    "SHA256SUMS.txt にポータブル版 ZIP のハッシュが見つかりません".to_string(),
+                )
             })?;
 
+            // Verify SHA-256 in memory BEFORE touching disk.
             let zip_bytes = https_get_bytes(zip_url, &user_agent, MAX_ASSET_BYTES)?;
-            let zip_path = work_dir.join(kasumi_core::PORTABLE_ZIP_ASSET_NAME);
-            fs::write(&zip_path, &zip_bytes)?;
-
-            if !kasumi_core::verify_sha256(&zip_bytes, &expected_sha) {
-                let _ = fs::remove_file(&zip_path);
-                return Err(PlatformError::Os(
-                    "SHA-256 verification failed for portable ZIP".to_string(),
+            if !kasumi_core::verify_sha256(&zip_bytes, &expected_hash) {
+                return Err(crate::error::PlatformError::Os(
+                    "ポータブル版 ZIP の SHA-256 ハッシュ検証に失敗しました（ファイルは書き出されていません）"
+                        .to_string(),
                 ));
             }
 
+            if work_dir.exists() {
+                let _ = fs::remove_dir_all(&work_dir);
+            }
             let extract_dir = work_dir.join("extracted");
             fs::create_dir_all(&extract_dir)?;
+            let zip_path = work_dir.join(kasumi_core::PORTABLE_ZIP_ASSET_NAME);
+            fs::write(&zip_path, &zip_bytes)?;
 
-            let tar_status = Command::new("tar.exe")
+            let system_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let tar_exe = std::path::PathBuf::from(system_root)
+                .join("System32")
+                .join("tar.exe");
+            let status = Command::new(&tar_exe)
                 .arg("-xf")
                 .arg(&zip_path)
                 .arg("-C")
                 .arg(&extract_dir)
                 .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|e| PlatformError::Os(format!("failed to invoke tar.exe: {e}")))?;
-            if !tar_status.success() {
-                return Err(PlatformError::Os(format!(
-                    "tar.exe failed to extract portable archive (exit: {tar_status})"
+                .status()?;
+            if !status.success() {
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err(crate::error::PlatformError::Os(format!(
+                    "tar.exe による更新アーカイブの展開に失敗しました (status: {status})"
                 )));
             }
 
-            let new_exe = extract_dir.join("kasumi.exe");
-            if !new_exe.is_file() {
-                return Err(PlatformError::Os(
-                    "extracted portable archive does not contain kasumi.exe".to_string(),
+            let extracted_exe = extract_dir.join("kasumi.exe");
+            if !extracted_exe.is_file() {
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err(crate::error::PlatformError::Os(
+                    "展開されたアーカイブ内に kasumi.exe が見つかりません".to_string(),
                 ));
             }
 
@@ -397,27 +380,25 @@ impl Updater for WindowsUpdater {
                 let _ = fs::remove_file(&old_exe);
             }
 
-            fs::rename(current_exe, &old_exe).map_err(|e| {
-                PlatformError::Os(format!("failed to move current executable to .old: {e}"))
-            })?;
-
-            if let Err(copy_err) = fs::copy(&new_exe, current_exe) {
+            fs::rename(current_exe, &old_exe)?;
+            if let Err(copy_err) = fs::copy(&extracted_exe, current_exe) {
                 let _ = fs::rename(&old_exe, current_exe);
-                return Err(PlatformError::Os(format!(
-                    "failed to copy updated executable into place (rolled back): {copy_err}"
-                )));
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err(crate::error::PlatformError::Io(copy_err));
             }
+            let _ = fs::remove_dir_all(&work_dir);
 
-            let script_name = "apply-portable-restart.cmd";
-            let script_content = format!(
-                "@echo off\r\n\
-                 chcp 65001 >nul\r\n\
-                 cd /d {quoted_install_dir}\r\n\
-                 ping -n 2 127.0.0.1 >nul\r\n\
-                 start \"\" {quoted_current_exe} --daemon\r\n"
-            );
-            fs::write(work_dir.join(script_name), script_content)?;
-            spawn_hidden_cmd_script(&work_dir, script_name)?;
+            let pid_str = std::process::id().to_string();
+            if let Err(spawn_err) = Command::new(current_exe)
+                .args(["--daemon", "--wait-pid", &pid_str])
+                .current_dir(install_dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+            {
+                let _ = fs::remove_file(current_exe);
+                let _ = fs::rename(&old_exe, current_exe);
+                return Err(crate::error::PlatformError::Io(spawn_err));
+            }
             Ok(())
         }
     }

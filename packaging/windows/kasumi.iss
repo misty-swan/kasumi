@@ -54,16 +54,19 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\kasumi.exe"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\kasumi.exe"; Parameters: "--daemon"; Flags: nowait runhidden; Check: WizardSilent
 
 [UninstallRun]
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM kasumi.exe"; Flags: runhidden; RunOnceId: "StopKasumiOnUninstall"
+Filename: "{sys}\taskkill.exe"; Parameters: "/IM kasumi.exe"; Flags: runhidden; RunOnceId: "StopKasumiGracefulOnUninstall"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM kasumi.exe"; Flags: runhidden; RunOnceId: "StopKasumiForceOnUninstall"
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
-  // Stop any running Kasumi daemon/UI process before replacing kasumi.exe on upgrade.
+  // Attempt graceful termination first, then force-stop any straggler before replacing kasumi.exe.
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM kasumi.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM kasumi.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := '';
 end;

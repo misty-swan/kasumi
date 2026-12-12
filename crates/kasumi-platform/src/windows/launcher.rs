@@ -309,6 +309,11 @@ impl AppLauncher for WindowsAppLauncher {
     }
 
     fn open_install_dir(&self, entry: &AppEntry) -> Result<(), PlatformError> {
+        if let Some(exec_file) = entry.exec_path.as_deref().filter(|p| p.is_file()) {
+            if try_open_folder_and_select_item(exec_file).is_ok() {
+                return Ok(());
+            }
+        }
         let dir = entry
             .exec_path
             .as_deref()
@@ -439,5 +444,80 @@ impl AppLauncher for WindowsAppLauncher {
                 "SetSuspendState returned false".to_string(),
             ))
         }
+    }
+
+    fn restart_system(&self) -> Result<(), crate::error::PlatformError> {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("shutdown.exe")
+            .args(["/r", "/t", "0"])
+            .creation_flags(0x0800_0000)
+            .spawn()?;
+        Ok(())
+    }
+
+    fn shutdown_system(&self) -> Result<(), crate::error::PlatformError> {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("shutdown.exe")
+            .args(["/s", "/t", "0"])
+            .creation_flags(0x0800_0000)
+            .spawn()?;
+        Ok(())
+    }
+
+    fn sign_out(&self) -> Result<(), crate::error::PlatformError> {
+        use windows::Win32::System::Shutdown::{
+            ExitWindowsEx, EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER,
+        };
+        unsafe {
+            ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER)
+                .map_err(|e| crate::error::PlatformError::Os(e.to_string()))
+        }
+    }
+
+    fn empty_recycle_bin(&self) -> Result<(), crate::error::PlatformError> {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::{
+            SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+        };
+        unsafe {
+            let _ = SHEmptyRecycleBinW(
+                None,
+                PCWSTR::null(),
+                SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI,
+            );
+        }
+        Ok(())
+    }
+}
+
+
+fn try_open_folder_and_select_item(file_path: &std::path::Path) -> Result<(), crate::error::PlatformError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+    let mut wide: Vec<u16> = file_path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return Err(crate::error::PlatformError::Os("invalid path".to_string()));
+    }
+    wide.push(0);
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = hr.is_ok();
+        let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        if pidl.is_null() {
+            if should_uninit {
+                CoUninitialize();
+            }
+            return Err(crate::error::PlatformError::Os("ILCreateFromPathW returned null".to_string()));
+        }
+        let res = SHOpenFolderAndSelectItems(pidl, None, 0);
+        ILFree(Some(pidl.cast_const()));
+        if should_uninit {
+            CoUninitialize();
+        }
+        res.map_err(|e| crate::error::PlatformError::Os(e.to_string()))
     }
 }

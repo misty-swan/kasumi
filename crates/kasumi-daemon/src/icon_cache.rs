@@ -103,6 +103,10 @@ impl IconCacheManager {
         };
 
         // 既にハッシュが設定され、対応 PNG もキャッシュ済みのエントリを高速に除外
+        let mut active_hashes: HashSet<String> = entries
+            .iter()
+            .filter_map(|e| e.icon_hash.as_ref().filter(|h| !h.is_empty()).cloned())
+            .collect();
         let mut pending = Vec::new();
         let mut skipped_count = 0usize;
         for entry in entries {
@@ -119,6 +123,7 @@ impl IconCacheManager {
         }
 
         if pending.is_empty() {
+            sweep_orphan_icon_files(&self.icons_dir, &active_hashes);
             tracing::debug!(
                 total = entries.len(),
                 skipped = skipped_count,
@@ -128,7 +133,7 @@ impl IconCacheManager {
         }
 
         let mut extracted_count = 0usize;
-        let mut db_updated_count = 0usize;
+        let mut db_updates: Vec<(String, String)> = Vec::new();
 
         for entry in pending {
             let png_bytes = match self.extractor.extract_png(entry, self.icon_size) {
@@ -159,26 +164,30 @@ impl IconCacheManager {
                 }
                 cached_hashes.insert(hash.clone());
             }
+            active_hashes.insert(hash.clone());
 
-            // ハッシュ値に変化がある場合のみ SQLite とインメモリキャッシュを更新
+            // ハッシュ値に変化がある場合のみ SQLite バッチ更新キューとインメモリキャッシュを更新
             if entry.icon_hash.as_deref() != Some(hash.as_str()) {
-                {
-                    let db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(err) = db_guard.update_icon_hash(&entry.id, &hash) {
-                        tracing::warn!(
-                            app_id = %entry.id,
-                            error = %err,
-                            "failed to update icon_hash in SQLite"
-                        );
-                    } else {
-                        db_updated_count += 1;
-                    }
-                }
+                db_updates.push((entry.id.clone(), hash.clone()));
                 self.provider.update_icon_hash(&entry.id, hash);
             }
 
             extracted_count += 1;
         }
+
+        let db_updated_count = if db_updates.is_empty() {
+            0
+        } else {
+            let mut db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            match db_guard.batch_update_icon_hashes(&db_updates) {
+                Ok(n) => n,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to batch update icon_hash in SQLite");
+                    0
+                }
+            }
+        };
+        sweep_orphan_icon_files(&self.icons_dir, &active_hashes);
 
         tracing::info!(
             total = entries.len(),
@@ -342,5 +351,51 @@ mod tests {
         assert_eq!(extractor.calls.load(Ordering::SeqCst), 1);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+fn sweep_orphan_icon_files(
+    icons_dir: &std::path::Path,
+    active_hashes: &std::collections::HashSet<String>,
+) {
+    use std::time::{Duration, SystemTime};
+
+    const ORPHAN_PNG_MAX_AGE: Duration = Duration::from_secs(7 * 86_400);
+    const TEMP_FILE_MAX_AGE: Duration = Duration::from_secs(3_600);
+
+    let Ok(read_dir) = std::fs::read_dir(icons_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+
+    for entry in read_dir.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+
+        let age = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .unwrap_or(Duration::ZERO);
+
+        if name_str.starts_with('.') && name_str.ends_with(".tmp") {
+            if age >= TEMP_FILE_MAX_AGE {
+                let _ = std::fs::remove_file(entry.path());
+            }
+            continue;
+        }
+
+        if let Some(stem) = name_str.strip_suffix(".png") {
+            if stem.len() == 64
+                && stem.bytes().all(|b| b.is_ascii_hexdigit())
+                && !active_hashes.contains(stem)
+                && age >= ORPHAN_PNG_MAX_AGE
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }

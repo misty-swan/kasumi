@@ -238,4 +238,76 @@ impl WindowHelper for WindowsWindowHelper {
             fg_pid == pid
         }
     }
+
+    fn active_ime_composing(&self) -> Option<bool> {
+        use windows::Win32::UI::Input::Ime::{
+            ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let himc = ImmGetContext(hwnd);
+            if himc.is_invalid() {
+                return Some(false);
+            }
+            let byte_len = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+            let _ = ImmReleaseContext(hwnd, himc);
+            Some(byte_len > 0)
+        }
+    }
+
+    fn is_system_light_theme(&self) -> Option<bool> {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use windows::core::w;
+        use windows::Win32::System::Registry::{
+            RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+        };
+
+        unsafe {
+            let mut val: u32 = 0;
+            let mut pcb: u32 = size_of::<u32>() as u32;
+            let status = RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut val as *mut u32).cast::<c_void>()),
+                Some(&mut pcb),
+            );
+            if status.is_ok() {
+                Some(val != 0)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn sync_window_theme(&self, is_light: bool) {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if !hwnd.0.is_null() {
+                let use_dark = BOOL::from(!is_light);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&use_dark as *const BOOL).cast::<c_void>(),
+                    size_of::<BOOL>() as u32,
+                );
+            }
+        }
+    }
 }

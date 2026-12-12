@@ -18,9 +18,15 @@ use super::{
 };
 use crate::theme;
 
-/// Creates a `text` widget with `Shaping::Advanced` enabled for CJK / Unicode glyphs.
+/// Creates a `text` widget using `Shaping::Basic` for pure-ASCII strings and `Shaping::Advanced` for CJK / Unicode glyphs.
 pub(super) fn ui_text<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(content).shaping(text::Shaping::Advanced)
+    let frag = content.into_fragment();
+    let shaping = if frag.is_ascii() {
+        text::Shaping::Basic
+    } else {
+        text::Shaping::Advanced
+    };
+    text(frag).shaping(shaping)
 }
 
 /// Truncates a single-line string in the middle so both prefix and filename tail remain visible.

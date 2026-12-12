@@ -133,6 +133,8 @@ impl KasumiApp {
     }
 
     pub(super) fn show_window(&mut self) -> Task<Message> {
+        self.current_modifiers = Default::default();
+        self.last_ime_commit_at = None;
         self.visible = true;
         self.show_generation = self.show_generation.wrapping_add(1);
         self.shown_at = Some(Instant::now());
@@ -175,6 +177,8 @@ impl KasumiApp {
     }
 
     pub(super) fn hide_window(&mut self) -> Task<Message> {
+        self.current_modifiers = Default::default();
+        self.last_ime_commit_at = None;
         if !self.visible {
             return Task::none();
         }
@@ -244,5 +248,15 @@ impl KasumiApp {
             );
         }
         Task::none()
+    }
+
+    pub(crate) fn refocus_window(&mut self) -> iced::Task<crate::app::Message> {
+        self.current_modifiers = Default::default();
+        self.last_ime_commit_at = None;
+        self.ime_composing = false;
+        if !self.visible {
+            return self.show_window();
+        }
+        iced::widget::text_input::focus(self.search_input_id.clone())
     }
 }

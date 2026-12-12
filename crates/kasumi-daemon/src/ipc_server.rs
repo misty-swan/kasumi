@@ -78,7 +78,10 @@ impl IpcServer {
                 res = server.connect() => {
                     res?;
                     let connected = server;
-                    server = ServerOptions::new().create(endpoint)?;
+                    server = kasumi_platform::windows::create_restricted_named_pipe_raw(endpoint, false).and_then(|raw_owned| {
+                    use std::os::windows::io::IntoRawHandle;
+                    unsafe { tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(raw_owned.into_raw_handle()) }
+                })?;
 
                     let providers = Arc::clone(&self.providers);
                     let ui_manager = Arc::clone(&self.ui_manager);
@@ -181,7 +184,17 @@ async fn handle_connection<S>(
     let mut attached_conn_id: Option<u64> = None;
 
     loop {
-        let msg: UiToDaemon = match read_frame(&mut reader).await {
+        let msg: UiToDaemon = match {
+            const UNATTACHED_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+            if attached_conn_id.is_none() {
+                match tokio::time::timeout(UNATTACHED_IDLE_TIMEOUT, read_frame(&mut reader)).await {
+                    Ok(res) => res,
+                    Err(_) => break,
+                }
+            } else {
+                read_frame(&mut reader).await
+            }
+        } {
             Ok(Some(msg)) => msg,
             Ok(None) => {
                 tracing::debug!(?attached_conn_id, "IPC client closed connection cleanly");

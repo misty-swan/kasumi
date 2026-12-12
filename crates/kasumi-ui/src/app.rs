@@ -107,6 +107,9 @@ pub struct KasumiApp {
     window_id: Option<window::Id>,
     search_input_id: text_input::Id,
     results_scrollable_id: scrollable::Id,
+
+    pub(crate) theme_pref: kasumi_core::ThemePreference,
+    pub(crate) is_light_theme: bool,
 }
 
 /// Returns the platform-appropriate default UI font with Japanese glyph coverage.
@@ -194,24 +197,27 @@ impl KasumiApp {
             window_id: None,
             search_input_id,
             results_scrollable_id,
+            theme_pref: kasumi_core::ThemePreference::Dark,
+            is_light_theme: false,
         };
 
         (app, init_task)
     }
 
-    fn theme(&self) -> Theme {
-        theme::kasumi_theme()
+    pub fn theme(&self) -> Theme {
+        theme::kasumi_theme_for(self.is_light_theme)
     }
 
     fn subscription(&self) -> Subscription<Message> {
         let ipc_sub = ipc_client::subscription(self.endpoint.clone()).map(Message::Ipc);
         let window_sub = window::events().map(|(id, event)| Message::WindowEvent(id, event));
-        let key_sub = event::listen_with(|ev, status, _id| match ev {
-            iced::Event::Keyboard(kb_ev) => Some(Message::KeyboardEvent(kb_ev, status)),
-            _ => None,
-        });
-
-        let mut subs = vec![ipc_sub, window_sub, key_sub];
+        let mut subs = vec![ipc_sub, window_sub];
+        if self.visible {
+            subs.push(event::listen_with(|ev, status, _id| match ev {
+                iced::Event::Keyboard(kb_ev) => Some(Message::KeyboardEvent(kb_ev, status)),
+                _ => None,
+            }));
+        }
         if !self.visible && self.ui_idle_timeout_secs > 0 {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::IdleTick));
         }
@@ -281,6 +287,8 @@ impl KasumiApp {
 
     fn handle_daemon_message(&mut self, msg: DaemonToUi) -> Task<Message> {
         match msg {
+            DaemonToUi::Refocus => self.refocus_window(),
+            DaemonToUi::Quit => iced::exit(),
             DaemonToUi::Show => self.show_window(),
             DaemonToUi::Hide => self.hide_window(),
             DaemonToUi::SearchResults { seq, items } => {
@@ -311,7 +319,7 @@ impl KasumiApp {
                     self.error_message = None;
                     self.send_search();
                     Task::batch([
-                        text_input::focus(self.search_input_id.clone()),
+                        Task::batch([text_input::focus(self.search_input_id.clone()), text_input::move_cursor_to_end(self.search_input_id.clone())]),
                         self.reset_scroll_to_top(),
                     ])
                 }
@@ -320,11 +328,17 @@ impl KasumiApp {
                 self.error_message = Some(message);
                 Task::none()
             }
-            DaemonToUi::ConfigUpdated {
+            DaemonToUi::ConfigUpdated { 
                 ui_idle_timeout_secs,
                 reset_ime_on_show,
-                monitor_policy,
-            } => {
+                monitor_policy, theme } => {
+                self.theme_pref = theme;
+                self.is_light_theme = match theme {
+                    kasumi_core::ThemePreference::Dark => false,
+                    kasumi_core::ThemePreference::Light => true,
+                    kasumi_core::ThemePreference::System => self.window_helper.is_system_light_theme().unwrap_or(false),
+                };
+                self.window_helper.sync_window_theme(self.is_light_theme);
                 self.ui_idle_timeout_secs = ui_idle_timeout_secs;
                 self.reset_ime_on_show = reset_ime_on_show;
                 self.monitor_policy = monitor_policy;

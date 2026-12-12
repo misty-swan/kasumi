@@ -242,6 +242,21 @@ fn spec_to_modifiers(spec: &HotkeySpec) -> HOT_KEY_MODIFIERS {
 }
 
 fn spec_to_vk(key: &str) -> Result<u32, PlatformError> {
+    if key.len() == 1 {
+        let b = key.as_bytes()[0];
+        if b.is_ascii_graphic() && !b.is_ascii_alphanumeric() {
+            unsafe {
+                let layout = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout(0);
+                let scanned = windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanExW(b as u16, layout);
+                if scanned != -1 {
+                    let vk_low = (scanned as u16) & 0x00FF;
+                    if vk_low != 0 && vk_low != 0xFF {
+                        return Ok(vk_low as _);
+                    }
+                }
+            }
+        }
+    }
     match key {
         "Space" => Ok(VK_SPACE.0 as u32),
         "Enter" => Ok(VK_RETURN.0 as u32),

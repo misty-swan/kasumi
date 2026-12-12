@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, IDI_APPLICATION,
     IMAGE_FLAGS, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
     SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
     WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP,
 };
 
@@ -382,6 +382,20 @@ unsafe extern "system" fn tray_wnd_proc(
                 encode_wide_buf(&notif.title, &mut info_nid.szInfoTitle);
                 encode_wide_buf(&notif.body, &mut info_nid.szInfo);
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &info_nid);
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let (new_hicon, new_owns) = load_tray_hicon();
+            let old_hicon = state.hicon;
+            let old_owns = state.owns_hicon;
+            state.hicon = new_hicon;
+            state.owns_hicon = new_owns;
+            state.nid.hIcon = new_hicon;
+            state.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &state.nid);
+            if old_owns && !old_hicon.is_invalid() && old_hicon != new_hicon {
+                let _ = DestroyIcon(old_hicon);
             }
             LRESULT(0)
         }

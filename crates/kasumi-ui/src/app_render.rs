@@ -16,7 +16,7 @@ use crate::theme;
 fn badge_pill<'a>(label: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     container(
         ui_text(label)
-            .size(10)
+            .size(11)
             .color(theme::TEXT_MUTED)
             .wrapping(text::Wrapping::None),
     )
