@@ -38,6 +38,8 @@ pub trait WindowHelper: Send + Sync {
     );
     fn is_window_foreground(&self, window_handle: RawWindowHandle) -> bool;
     fn is_pid_foreground(&self, pid: u32) -> bool;
+    fn is_system_light_theme(&self) -> Option<bool>;
+    fn sync_window_theme(&self, is_light: bool);
 }
 
 pub trait HotkeyListener: Send + Sync {
@@ -180,4 +182,4 @@ macOS 版は v0.1 では本実装しないが、抽象化トレイトが Windows
 - **アイコン抽出:** `NSWorkspace` の `iconForFile:` から画像を取得し、`64x64` PNG に変換してキャッシュする。
 - **グローバルホットキー:** アクセシビリティ権限が不要な Carbon `RegisterEventHotKey` を第一候補とする。
 - **ウィンドウ・IME 制御:** `NSPanel`（`nonactivatingPanel` + `canJoinAllSpaces`）でフルスクリーン Space 上にも重ねて表示し、Text Input Source Services（`TISSelectInputSource`）で ASCII 入力へ切り替える。
-- **アプリ起動・IPC:** `NSWorkspace` の `openApplicationAtURL:configuration:completionHandler:` で起動し、IPC には Unix Domain Socket（`<temp_dir>/kasumi-<username>.sock`）を使う。
+- **アプリ起動・IPC:** `NSWorkspace` の `openApplicationAtURL:configuration:completionHandler:` で起動し、IPC には Unix Domain Socket（`<temp_dir>/kasumi-<token>.sock`）を使う。

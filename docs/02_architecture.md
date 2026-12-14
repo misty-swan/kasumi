@@ -214,6 +214,6 @@ SQLite は `rusqlite` を WAL モード（`PRAGMA journal_mode = WAL; PRAGMA syn
 
 設定 GUI（`--settings`）および手動編集による `config.toml` の変更を安全かつ無停止で反映するため、以下の永続化・リロード設計を採用する。
 
-- **コメント保持パッチ（`toml_edit`）:** `kasumi-core` の `render_updated_config_toml` および `save_config_preserving_comments` により、既存の `config.toml` を `toml_edit::DocumentMut` としてパースし、ユーザーのコメント・空行・書式（decor）を保持したまま変更値のみを上書きする。既存ファイルに TOML 構文破損がある場合は、元の内容を `<path>.bak` へ退避した上で既定テンプレートから安全に再生成する。
-- **原子的置換:** ファイル書き込みは同一ディレクトリ内の一時ファイル作成＋`sync_all()`＋原子的リネーム（Windows では `atomic_write_file` 経由の `MoveFileExW`）で行い、書き込み途中のクラッシュや同時読み込みによる設定ファイル破損を防ぐ。
+- **コメント保持パッチ（`toml_edit`）:** `kasumi-core` の `render_updated_config_toml` により、既存の `config.toml` を `toml_edit::DocumentMut` としてパースし、ユーザーのコメント・空行・書式（decor）を保持したまま変更値のみを上書きしたパッチを生成する。既存ファイルに TOML 構文破損がある場合は、元の内容を `<path>.bak` へ退避した上で既定テンプレートから安全に再生成する。
+- **原子的置換:** 設定 GUI・デーモンでは `render_updated_config_toml` で生成したパッチを `kasumi_platform::atomic_write_file`（同一ディレクトリ内の一時ファイル作成＋`sync_all()`＋原子的リネーム、Windows では `MoveFileExW`）で原子的に置換し、書き込み途中のクラッシュや同時読み込みによる設定ファイル破損を防ぐ。また、`kasumi-core` 単体の `save_config_preserving_comments` も同一ディレクトリ内の一時ファイル作成＋`sync_all()`＋リネームによる安全な保存を提供する。
 - **新ホットキー競合時の自動ロールバック:** `ReloadConfig` またはファイル監視によるホットリロードでホットキー変更が要求された際、新しいホットキーの登録が `PlatformError::HotkeyConflict` 等で失敗した場合は、直前まで有効だった旧ホットキーの登録を自動的にロールバック・復元する。リロード結果は `DaemonToUi::ConfigReloadResult` として設定 GUI へ返却され、トレイ状態とあわせて競合を即座に通知する。
