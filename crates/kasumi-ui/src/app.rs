@@ -52,6 +52,7 @@ const DEFAULT_VIEWPORT_HEIGHT: f32 = 310.0;
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub endpoint: String,
+    pub ui_trim_after_secs: u64,
     pub ui_idle_timeout_secs: u64,
     pub icons_dir: PathBuf,
     pub reset_ime_on_show: bool,
@@ -73,7 +74,8 @@ pub enum Message {
     WindowEvent(window::Id, window::Event),
     VerifyForegroundAfterGrace(u64),
     ForegroundVerified(u64, bool),
-    IdleTick,
+    IdleTrim(u64),
+    IdleShutdown(u64),
     NoOp,
 }
 
@@ -90,9 +92,13 @@ pub struct KasumiApp {
     visible: bool,
     show_generation: u64,
     shown_at: Option<Instant>,
+    #[allow(dead_code)]
     hidden_since: Option<Instant>,
     tool_window_configured: bool,
+    ui_trim_after_secs: u64,
     ui_idle_timeout_secs: u64,
+    idle_generation: u64,
+    working_set_trimmed: bool,
     reset_ime_on_show: bool,
     monitor_policy: MonitorPolicy,
     ime_composing: bool,
@@ -161,13 +167,7 @@ impl KasumiApp {
         let visible = !config.start_hidden;
         let now = Instant::now();
 
-        let init_task = if visible {
-            text_input::focus(search_input_id.clone())
-        } else {
-            Task::none()
-        };
-
-        let app = Self {
+        let mut app = Self {
             endpoint: config.endpoint,
             ipc_tx: None,
             query: String::new(),
@@ -182,7 +182,10 @@ impl KasumiApp {
             shown_at: if visible { Some(now) } else { None },
             hidden_since: if visible { None } else { Some(now) },
             tool_window_configured: false,
+            ui_trim_after_secs: config.ui_trim_after_secs,
             ui_idle_timeout_secs: config.ui_idle_timeout_secs,
+            idle_generation: 0,
+            working_set_trimmed: false,
             reset_ime_on_show: config.reset_ime_on_show,
             monitor_policy: config.monitor_policy,
             ime_composing: false,
@@ -201,6 +204,12 @@ impl KasumiApp {
             is_light_theme: false,
         };
 
+        let init_task = if visible {
+            text_input::focus(app.search_input_id.clone())
+        } else {
+            app.schedule_idle_tasks()
+        };
+
         (app, init_task)
     }
 
@@ -217,9 +226,6 @@ impl KasumiApp {
                 iced::Event::Keyboard(kb_ev) => Some(Message::KeyboardEvent(kb_ev, status)),
                 _ => None,
             }));
-        }
-        if !self.visible && self.ui_idle_timeout_secs > 0 {
-            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::IdleTick));
         }
         Subscription::batch(subs)
     }
@@ -265,7 +271,8 @@ impl KasumiApp {
                 }
                 Task::none()
             }
-            Message::IdleTick => self.handle_idle_tick(),
+            Message::IdleTrim(gen) => self.handle_idle_trim(gen),
+            Message::IdleShutdown(gen) => self.handle_idle_shutdown(gen),
             Message::NoOp => Task::none(),
         }
     }
@@ -328,23 +335,35 @@ impl KasumiApp {
                 self.error_message = Some(message);
                 Task::none()
             }
-            DaemonToUi::ConfigUpdated { 
+            DaemonToUi::ConfigUpdated {
                 ui_idle_timeout_secs,
                 reset_ime_on_show,
-                monitor_policy, theme } => {
+                monitor_policy,
+                theme,
+                ui_trim_after_secs,
+            } => {
                 self.theme_pref = theme;
                 self.is_light_theme = match theme {
                     kasumi_core::ThemePreference::Dark => false,
                     kasumi_core::ThemePreference::Light => true,
-                    kasumi_core::ThemePreference::System => self.window_helper.is_system_light_theme().unwrap_or(false),
+                    kasumi_core::ThemePreference::System => {
+                        self.window_helper.is_system_light_theme().unwrap_or(false)
+                    }
                 };
                 self.window_helper.sync_window_theme(self.is_light_theme);
                 self.ui_idle_timeout_secs = ui_idle_timeout_secs;
+                self.ui_trim_after_secs = ui_trim_after_secs;
                 self.reset_ime_on_show = reset_ime_on_show;
                 self.monitor_policy = monitor_policy;
-                Task::none()
+                if !self.visible {
+                    self.schedule_idle_tasks()
+                } else {
+                    Task::none()
+                }
             }
-            DaemonToUi::Pong => Task::none(),
+            DaemonToUi::Pong
+            | DaemonToUi::ConfigReloadResult { .. }
+            | DaemonToUi::DaemonStatus { .. } => Task::none(),
         }
     }
 

@@ -115,19 +115,62 @@ impl KasumiApp {
         )
     }
 
-    pub(super) fn handle_idle_tick(&mut self) -> Task<Message> {
-        if self.visible || self.ui_idle_timeout_secs == 0 {
+    pub(super) fn schedule_idle_tasks(&mut self) -> Task<Message> {
+        self.idle_generation = self.idle_generation.wrapping_add(1);
+        let gen = self.idle_generation;
+
+        if self.visible {
             return Task::none();
         }
-        if let Some(since) = self.hidden_since {
-            if since.elapsed() >= Duration::from_secs(self.ui_idle_timeout_secs) {
-                tracing::info!(
-                    "kasumi-ui idle timeout reached ({}s), sending ShutdownNotice and exiting",
-                    self.ui_idle_timeout_secs
-                );
-                self.send_ipc(UiToDaemon::ShutdownNotice);
-                return iced::exit();
-            }
+
+        let mut tasks = Vec::new();
+        let skip_trim = self.ui_idle_timeout_secs > 0
+            && self.ui_trim_after_secs >= self.ui_idle_timeout_secs;
+        if self.ui_trim_after_secs > 0 && !self.working_set_trimmed && !skip_trim {
+            let trim_secs = self.ui_trim_after_secs;
+            tasks.push(Task::perform(
+                async move {
+                    tokio::time::sleep(Duration::from_secs(trim_secs)).await;
+                    gen
+                },
+                Message::IdleTrim,
+            ));
+        }
+
+        if self.ui_idle_timeout_secs > 0 {
+            let timeout_secs = self.ui_idle_timeout_secs;
+            tasks.push(Task::perform(
+                async move {
+                    tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+                    gen
+                },
+                Message::IdleShutdown,
+            ));
+        }
+
+        Task::batch(tasks)
+    }
+
+    pub(super) fn handle_idle_trim(&mut self, gen: u64) -> Task<Message> {
+        if gen == self.idle_generation && !self.visible && !self.working_set_trimmed {
+            self.icon_cache.clear();
+            kasumi_platform::trim_working_set();
+            self.working_set_trimmed = true;
+            tracing::debug!(
+                "UI アイドル Stage 1: アイコンキャッシュ解放と Working Set トリミングを実行しました"
+            );
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_idle_shutdown(&mut self, gen: u64) -> Task<Message> {
+        if gen == self.idle_generation && !self.visible && self.ui_idle_timeout_secs > 0 {
+            tracing::info!(
+                "kasumi-ui idle timeout reached ({}s), sending ShutdownNotice and exiting",
+                self.ui_idle_timeout_secs
+            );
+            self.send_ipc(UiToDaemon::ShutdownNotice);
+            return iced::exit();
         }
         Task::none()
     }
@@ -137,6 +180,8 @@ impl KasumiApp {
         self.last_ime_commit_at = None;
         self.visible = true;
         self.show_generation = self.show_generation.wrapping_add(1);
+        self.idle_generation = self.idle_generation.wrapping_add(1);
+        self.working_set_trimmed = false;
         self.shown_at = Some(Instant::now());
         self.hidden_since = None;
         self.ime_composing = false;
@@ -198,9 +243,12 @@ impl KasumiApp {
         // Prewarm the empty-query list in the background so the next reveal renders immediately.
         self.send_search();
 
+        let idle_task = self.schedule_idle_tasks();
+
         Task::batch([
             self.reset_scroll_to_top(),
             self.with_window_id(|id| window::change_mode(id, window::Mode::Hidden)),
+            idle_task,
         ])
     }
 

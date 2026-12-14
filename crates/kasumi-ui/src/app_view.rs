@@ -5,7 +5,7 @@ use iced::font::Weight;
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::Key;
 use iced::widget::{span, text, text_input};
-use iced::{window, Font, Task};
+use iced::{window, Color, Font, Task};
 use kasumi_core::model::{
     MonitorPolicy, ACTION_COPY_PATH, ACTION_LAUNCH_ELEVATED, ACTION_OPEN_DIR,
 };
@@ -16,7 +16,6 @@ use super::{
     Message, ACTION_MENU_PAD_Y, ACTION_ROW_HEIGHT, ACTION_ROW_SPACING, LIST_PAD_Y, ROW_HEIGHT,
     ROW_SPACING, WINDOW_HEIGHT, WINDOW_WIDTH,
 };
-use crate::theme;
 
 /// Creates a `text` widget using `Shaping::Basic` for pure-ASCII strings and `Shaping::Advanced` for CJK / Unicode glyphs.
 pub(super) fn ui_text<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
@@ -260,6 +259,7 @@ pub(super) fn build_highlighted_spans<'a>(
     title: &'a str,
     query: &str,
     base_font: Font,
+    highlight_color: Color,
 ) -> Option<Vec<text::Span<'a, Message, Font>>> {
     if query.trim().is_empty() || title.is_empty() {
         return None;
@@ -286,7 +286,7 @@ pub(super) fn build_highlighted_spans<'a>(
             Some(prev) if prev != is_hit => {
                 let segment = &title[run_start_byte..byte_idx];
                 spans.push(if prev {
-                    span(segment).color(theme::ACCENT).font(bold_font)
+                    span(segment).color(highlight_color).font(bold_font)
                 } else {
                     span(segment)
                 });
@@ -299,7 +299,7 @@ pub(super) fn build_highlighted_spans<'a>(
     if let Some(last_flag) = current_flag {
         let segment = &title[run_start_byte..];
         spans.push(if last_flag {
-            span(segment).color(theme::ACCENT).font(bold_font)
+            span(segment).color(highlight_color).font(bold_font)
         } else {
             span(segment)
         });

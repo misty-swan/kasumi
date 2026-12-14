@@ -13,11 +13,14 @@ use super::{
 };
 use crate::theme;
 
-fn badge_pill<'a>(label: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+fn badge_pill<'a>(
+    label: impl text::IntoFragment<'a>,
+    tokens: &theme::PaletteTokens,
+) -> Element<'a, Message> {
     container(
         ui_text(label)
             .size(11)
-            .color(theme::TEXT_MUTED)
+            .color(tokens.badge_text)
             .wrapping(text::Wrapping::None),
     )
     .padding([2, 6])
@@ -29,20 +32,26 @@ fn render_action_menu<'a>(
     item_index: usize,
     item: &'a SearchItem,
     selected_action: usize,
+    tokens: &theme::PaletteTokens,
 ) -> Element<'a, Message> {
     let mut menu_col = column![].spacing(ACTION_ROW_SPACING);
 
     for (act_idx, action) in item.actions.iter().enumerate() {
         let is_act_selected = act_idx == selected_action;
         let label_color = if is_act_selected {
-            theme::TEXT_PRIMARY
+            tokens.text_primary
         } else {
-            theme::TEXT_SECONDARY
+            tokens.text_secondary
+        };
+        let marker_color = if is_act_selected {
+            tokens.accent_selected
+        } else {
+            tokens.accent
         };
         let marker = if is_act_selected { "▸" } else { " " };
 
         let mut line = row![
-            ui_text(marker).size(12).color(theme::ACCENT),
+            ui_text(marker).size(12).color(marker_color),
             ui_text(&action.label)
                 .size(13)
                 .color(label_color)
@@ -54,7 +63,7 @@ fn render_action_menu<'a>(
         .align_y(Alignment::Center);
 
         if let Some(hint) = action_shortcut_hint(&action.id, act_idx == 0) {
-            line = line.push(badge_pill(hint));
+            line = line.push(badge_pill(hint, tokens));
         }
 
         let act_btn = button(line)
@@ -84,6 +93,7 @@ const ALT_BADGES: [&str; 9] = [
 fn build_item_icon<'a>(
     item: &'a SearchItem,
     handle: Option<&image::Handle>,
+    tokens: &theme::PaletteTokens,
 ) -> Element<'a, Message> {
     if let Some(h) = handle {
         image(h.clone()).width(28).height(28).into()
@@ -94,7 +104,7 @@ fn build_item_icon<'a>(
             .next()
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_else(|| String::from("?"));
-        container(ui_text(initial).size(13).color(theme::ACCENT))
+        container(ui_text(initial).size(13).color(tokens.accent))
             .width(28)
             .height(28)
             .center_x(28)
@@ -110,32 +120,39 @@ impl KasumiApp {
         idx: usize,
         item: &'a SearchItem,
         base_font: Font,
+        tokens: &theme::PaletteTokens,
     ) -> Element<'a, Message> {
         let is_selected = idx == self.selected_index;
         let icon_handle = self.result_icons.get(idx).and_then(|opt| opt.as_ref());
-        let icon_widget = build_item_icon(item, icon_handle);
+        let icon_widget = build_item_icon(item, icon_handle, tokens);
 
-        let title_widget: Element<'_, Message> =
-            if let Some(spans) = build_highlighted_spans(&item.title, &self.query, base_font) {
-                rich_text(spans)
-                    .size(15)
-                    .color(theme::TEXT_PRIMARY)
-                    .wrapping(text::Wrapping::None)
-                    .into()
-            } else {
-                ui_text(&item.title)
-                    .size(15)
-                    .color(theme::TEXT_PRIMARY)
-                    .wrapping(text::Wrapping::None)
-                    .into()
-            };
+        let highlight_color = if is_selected {
+            tokens.accent_selected
+        } else {
+            tokens.accent
+        };
+        let title_widget: Element<'_, Message> = if let Some(spans) =
+            build_highlighted_spans(&item.title, &self.query, base_font, highlight_color)
+        {
+            rich_text(spans)
+                .size(15)
+                .color(tokens.text_primary)
+                .wrapping(text::Wrapping::None)
+                .into()
+        } else {
+            ui_text(&item.title)
+                .size(15)
+                .color(tokens.text_primary)
+                .wrapping(text::Wrapping::None)
+                .into()
+        };
 
         let mut text_col = column![title_widget].spacing(2).width(Length::Fill);
         if let Some(subtitle) = item.subtitle.as_deref().filter(|s| !s.is_empty()) {
             text_col = text_col.push(
                 ui_text(truncate_middle(subtitle, SUBTITLE_MAX_CHARS))
                     .size(11)
-                    .color(theme::TEXT_SECONDARY)
+                    .color(tokens.text_secondary)
                     .wrapping(text::Wrapping::None),
             );
         }
@@ -146,16 +163,16 @@ impl KasumiApp {
                 trailing = trailing.push(
                     ui_text(&action.label)
                         .size(11)
-                        .color(theme::ACCENT)
+                        .color(tokens.accent_selected)
                         .wrapping(text::Wrapping::None),
                 );
             }
             if item.actions.len() >= 2 {
-                trailing = trailing.push(badge_pill("Tab"));
+                trailing = trailing.push(badge_pill("Tab", tokens));
             }
         }
         if let Some(&alt_label) = ALT_BADGES.get(idx) {
-            trailing = trailing.push(badge_pill(alt_label));
+            trailing = trailing.push(badge_pill(alt_label, tokens));
         }
 
         let row_content = row![icon_widget, text_col, trailing]
@@ -174,6 +191,9 @@ impl KasumiApp {
     }
 
     pub(super) fn view(&self) -> Element<'_, Message> {
+        let current_theme = self.theme();
+        let tokens = theme::tokens_for_theme(&current_theme);
+
         let search_bar = text_input(
             "アプリを検索、計算 (1980*1.1)、コマンド (>)...",
             &self.query,
@@ -197,7 +217,7 @@ impl KasumiApp {
             } else {
                 "アプリを読み込み中..."
             };
-            container(ui_text(empty_label).size(14).color(theme::TEXT_MUTED))
+            container(ui_text(empty_label).size(14).color(tokens.text_muted))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -210,11 +230,11 @@ impl KasumiApp {
                 .padding([LIST_PAD_Y as u16, 0]);
 
             for (idx, item) in self.results.iter().enumerate() {
-                list = list.push(self.render_item_row(idx, item, base_font));
+                list = list.push(self.render_item_row(idx, item, base_font, tokens));
 
                 if idx == self.selected_index && item.actions.len() >= 2 {
                     if let Some(act_idx) = self.action_menu_index {
-                        list = list.push(render_action_menu(idx, item, act_idx));
+                        list = list.push(render_action_menu(idx, item, act_idx, tokens));
                     }
                 }
             }
@@ -238,18 +258,18 @@ impl KasumiApp {
         let left_footer: Element<'_, Message> = if let Some(err) = &self.error_message {
             ui_text(truncate_middle(err, 48))
                 .size(11)
-                .color(theme::DANGER_TEXT)
+                .color(tokens.danger_text)
                 .wrapping(text::Wrapping::None)
                 .into()
         } else if self.action_menu_index.is_some() {
             ui_text("↑/↓: アクション選択  •  Enter: 実行")
                 .size(11)
-                .color(theme::TEXT_MUTED)
+                .color(tokens.text_muted)
                 .into()
         } else {
             ui_text("↑/↓・Ctrl+J/K: 移動  •  Tab: アクション")
                 .size(11)
-                .color(theme::TEXT_MUTED)
+                .color(tokens.text_muted)
                 .into()
         };
 
@@ -264,7 +284,7 @@ impl KasumiApp {
         let footer = row![
             left_footer,
             Space::with_width(Length::Fill),
-            ui_text(right_hint).size(11).color(theme::TEXT_MUTED),
+            ui_text(right_hint).size(11).color(tokens.text_muted),
         ]
         .padding([6, 4])
         .align_y(Alignment::Center);

@@ -20,6 +20,7 @@ use crate::ipc_client::IpcEvent;
 fn sample_config(start_hidden: bool) -> AppConfig {
     AppConfig {
         endpoint: "test-ipc".to_string(),
+        ui_trim_after_secs: kasumi_core::config::DEFAULT_UI_TRIM_AFTER_SECS,
         ui_idle_timeout_secs: 300,
         icons_dir: PathBuf::from("/tmp/kasumi-test-icons"),
         reset_ime_on_show: true,
@@ -357,4 +358,125 @@ fn ime_composition_and_commit_grace_block_navigation_and_submit() {
 
     app.on_ime_closed();
     assert!(!app.ime_composing);
+}
+
+#[test]
+fn idle_stage1_trim_clears_icon_cache_and_resets_on_show() {
+    let dir = std::env::temp_dir().join(format!("kasumi-idle-trim-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let icon_path = dir.join("sample.png");
+    std::fs::write(&icon_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+    let (mut app, _) = KasumiApp::new(sample_config(true));
+    assert!(!app.visible);
+    assert!(!app.working_set_trimmed);
+    assert!(app.icon_cache.get_or_load(&icon_path).is_some());
+    assert!(!app.icon_cache.is_empty());
+
+    let gen = app.idle_generation;
+    let _ = app.update(Message::IdleTrim(gen));
+    assert!(app.working_set_trimmed);
+    assert!(app.icon_cache.is_empty());
+
+    // Re-showing window invalidates idle generation and clears trimmed flag.
+    let _ = app.update(Message::Ipc(IpcEvent::Message(DaemonToUi::Show)));
+    assert!(app.visible);
+    assert!(!app.working_set_trimmed);
+    assert_ne!(app.idle_generation, gen);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_idle_generation_timers_are_ignored_for_trim_and_shutdown() {
+    let dir = std::env::temp_dir().join(format!("kasumi-idle-gen-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let icon_path = dir.join("sample.png");
+    std::fs::write(&icon_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+    let (mut app, _) = KasumiApp::new(sample_config(true));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _ = app.update(Message::Ipc(IpcEvent::Connected(tx)));
+    let _ = rx.try_recv().unwrap(); // initial prewarm search
+
+    let old_gen = app.idle_generation;
+    assert!(app.icon_cache.get_or_load(&icon_path).is_some());
+
+    // Show window -> invalidates `old_gen`.
+    let _ = app.update(Message::Ipc(IpcEvent::Message(DaemonToUi::Show)));
+    let _ = rx.try_recv().unwrap(); // refresh search on show
+
+    // Stale timers firing after re-show must be ignored.
+    let _ = app.update(Message::IdleTrim(old_gen));
+    let _ = app.update(Message::IdleShutdown(old_gen));
+    assert!(!app.working_set_trimmed);
+    assert!(!app.icon_cache.is_empty());
+    assert!(rx.try_recv().is_err());
+
+    // Hide again -> creates a newer generation; `old_gen` must still be ignored while hidden.
+    let _ = app.update(Message::Ipc(IpcEvent::Message(DaemonToUi::Hide)));
+    let _ = rx.try_recv().unwrap(); // WindowHidden
+    let _ = rx.try_recv().unwrap(); // prewarm search
+    let new_gen = app.idle_generation;
+    assert_ne!(new_gen, old_gen);
+
+    let _ = app.update(Message::IdleTrim(old_gen));
+    let _ = app.update(Message::IdleShutdown(old_gen));
+    assert!(!app.working_set_trimmed);
+    assert!(!app.icon_cache.is_empty());
+    assert!(rx.try_recv().is_err());
+
+    // Current generation triggers ShutdownNotice.
+    let _ = app.update(Message::IdleShutdown(new_gen));
+    assert_eq!(rx.try_recv().unwrap(), UiToDaemon::ShutdownNotice);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_shutdown_does_not_exit_when_timeout_is_zero_and_config_updates_trim() {
+    let mut cfg = sample_config(true);
+    cfg.ui_idle_timeout_secs = 0;
+    let (mut app, _) = KasumiApp::new(cfg);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _ = app.update(Message::Ipc(IpcEvent::Connected(tx)));
+    let _ = rx.try_recv().unwrap(); // initial prewarm search
+
+    let gen = app.idle_generation;
+    let _ = app.update(Message::IdleShutdown(gen));
+    assert!(rx.try_recv().is_err());
+
+    // ConfigUpdated applies ui_trim_after_secs, theme, and reschedules idle generation while hidden.
+    let _ = app.update(Message::Ipc(IpcEvent::Message(DaemonToUi::ConfigUpdated {
+        ui_idle_timeout_secs: 0,
+        reset_ime_on_show: false,
+        monitor_policy: MonitorPolicy::Primary,
+        theme: kasumi_core::ThemePreference::Light,
+        ui_trim_after_secs: 15,
+    })));
+    assert_eq!(app.ui_trim_after_secs, 15);
+    assert_eq!(app.ui_idle_timeout_secs, 0);
+    assert!(app.is_light_theme);
+    assert_ne!(app.idle_generation, gen);
+
+    // Launcher ignores settings-specific daemon responses safely.
+    let _ = app.update(Message::Ipc(IpcEvent::Message(
+        DaemonToUi::ConfigReloadResult {
+            ok: true,
+            hotkey_label: "Alt+Space".to_string(),
+            hotkey_conflict: false,
+            autostart_synced: true,
+            rescan_triggered: false,
+            error: None,
+        },
+    )));
+    let _ = app.update(Message::Ipc(IpcEvent::Message(DaemonToUi::DaemonStatus {
+        hotkey_label: "Alt+Space".to_string(),
+        hotkey_conflict: false,
+        autostart_enabled: false,
+        is_scanning: false,
+    })));
+    assert!(rx.try_recv().is_err());
 }
