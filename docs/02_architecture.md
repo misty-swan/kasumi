@@ -10,7 +10,7 @@ Kasumi の設計は次の 3 点を軸にする。
 
 ## 2. プロセス構成とライフサイクル
 
-配布と運用を単純にするため、実行ファイルは `kasumi.exe` 1 つにまとめ、起動引数で常駐デーモン・UI プロセス・ワンショット CLI を切り替える。
+配布と運用を単純にするため、実行ファイルは `kasumi.exe` 1 つにまとめ、起動引数で常駐デーモン・UI プロセス・設定 GUI・ワンショット CLI を切り替える。
 
 ```text
 [ワンショット CLI] kasumi (引数なし) / --show / --toggle
@@ -22,25 +22,35 @@ Kasumi の設計は次の 3 点を軸にする。
   │  ・4 プロバイダ統合検索（App / Calc / Web / System）
   │  ・アプリ一覧・Frecency・Query Affinity 管理（インメモリ + SQLite）
   │  ・アイコンキャッシュ生成（64x64 PNG）と config.toml ホットリロード
-  │  ・Named Pipe IPC サーバー
+  │  ・Named Pipe IPC サーバー（control_task 経由の管理コマンド処理を含む）
   │
   ├── (ホットキー押下 / IPC 双方向フレーム通信)
-  ▼
-[必要時のみ] kasumi.exe --ui [--hidden]
-     ・RegisterUi ハンドシェイクで常駐 UI セッションとして登録
-     ・Iced (tiny-skia) による検索ウィンドウ・アクションメニュー描画
-     ・非表示のまま設定時間（既定 300 秒）操作がなければプロセス終了
+  │   ▼
+  │   [必要時のみ] kasumi.exe --ui [--hidden]
+  │        ・RegisterUi ハンドシェイクで常駐 UI セッションとして登録
+  │        ・Iced (tiny-skia) による検索ウィンドウ・アクションメニュー描画
+  │        ・2 段階アイドル制御（既定 60 秒でキャッシュ解放＋Working Set 解放、
+  │          既定 1800 秒でプロセス終了 / 0 指定で常時常駐）
+  │
+  └── (トレイ「設定...」・警告バルーン・IPC OpenSettings)
+      ▼
+      [オンデマンド] kasumi.exe --settings [--config <PATH>]
+           ・専用ミューテックス kasumi-settings-<token> で単一インスタンス制御
+           ・Iced による設定 GUI（閉じると即プロセス終了、常駐メモリ影響 0 MB）
+           ・ワンショット IPC（GetDaemonStatus / ReloadConfig / RebuildIndex）でデーモンと連携
 ```
 
-### UI のライフサイクル（プリウォーム対応ハイブリッド方式）
+### UI のライフサイクル（プリウォーム対応ハイブリッド方式 + 2 段階アイドル制御）
 
-毎回プロセスを起動すると初回遅延が目立ち、逆に UI を無制限に常駐させるとメモリを占有する。そこでプリウォームとアイドル終了を組み合わせる。
+毎回プロセスを起動すると初回遅延が目立ち、逆に UI を無制限に常駐させるとメモリを占有する。そこでプリウォームと 2 段階アイドル制御を組み合わせる。
 
 1. **初回プリウォーム（`--ui --hidden`）:** デーモン起動時の初回アプリスキャン完了後、バックグラウンドで `kasumi.exe --ui --hidden` を起動する。UI は非表示のまま `RegisterUi` 登録、初期設定（`ConfigUpdated`）の同期、空クエリ結果の先行取得まで済ませて待機するため、最初のホットキー押下からウォーム速度で表示できる。
-2. **常駐 UI 接続と CLI 接続の分離:** UI プロセスのみが接続直後に `RegisterUi` を送ってアクティブ UI セッションになる。`--show` や `--toggle` などのワンショット CLI 接続は `RegisterUi` を送らず要求フレームだけ流して閉じるため、待機中のウォーム UI セッションを切断・上書きしない。
+2. **常駐 UI 接続とワンショット接続の分離:** 検索 UI プロセスのみが接続直後に `RegisterUi` を送ってアクティブ UI セッションになる。`--show` / `--toggle` などのワンショット CLI や設定 GUI（`--settings`）からの管理コマンド接続は `RegisterUi` を送らず要求フレームだけ流して閉じるため、プリウォーム中・待機中の `--ui` セッションを切断・上書きしない。
 3. **コールド再起動:** アイドル終了後に呼び出された場合はデーモンが `kasumi.exe --ui`（`--config` 指定時は同パスを伝播）を起動する。起動直後から表示状態で立ち上がるため、重複 `Show` 送信による先頭入力文字の消失レースを起こさない。
 4. **非表示時のキャッシュ保持と再表示高速化:** `Esc` やフォーカス喪失でウィンドウを隠す際、UI 内のアイコン LRU キャッシュ（最大 64 件）を全破棄せず `trim_to(16)` で直近 16 件だけ残し、空クエリ結果を先行取得しておく。これによりメモリを抑えつつ次回表示時のアイコンちらつきを防ぐ。
-5. **アイドル終了:** 非表示のまま `ui_idle_timeout_secs`（既定 300 秒）が経過したら、`ShutdownNotice` を送って UI プロセスを終了し、メモリを OS へ返却する。
+5. **2 段階アイドル制御と単発タイマー化（`idle_generation`）:** 毎秒のポーリングタイマーは廃止し、非表示化や設定変更のたびに単調増加する `idle_generation` トークンを付した非同期単発タイマーでアイドル遷移を管理する（再表示等で世代が進むと古いタイマー発火は自動無効化される）。
+   - **Stage 1（`ui_trim_after_secs`、既定 60 秒）:** 非表示のまま経過するとアイコンキャッシュを全解放し、`trim_working_set()` を呼び出して未使用物理メモリを OS へ返却する。
+   - **Stage 2（`ui_idle_timeout_secs`、既定 1800 秒 / `0` で常時常駐）:** 非表示のまま経過すると `ShutdownNotice` を送って UI プロセスを終了し、メモリを完全に OS へ返却する（`0` 指定時は Stage 2 を無効化して常時常駐する）。
 
 ## 3. Cargo ワークスペースとモジュール構成
 
@@ -57,10 +67,11 @@ kasumi/
 │   │                     # ローマ字・標準アプリ辞書(romaji)、軽量電卓(calc)
 │   ├── kasumi-platform/  # OS 抽象化トレイト(traits)と OS 別実装(windows / macos / unix_stub)
 │   ├── kasumi-daemon/    # デーモン本体、4 プロバイダ(provider)、IPC サーバー、UI 管理、アイコン管理
-│   └── kasumi-ui/        # Iced UI(app / app_input / app_view / app_render / app_window)、
+│   └── kasumi-ui/        # Iced 検索 UI(app / app_input / app_view / app_render / app_window)、
+│                         # オンデマンド設定 GUI(settings/{mod,state,view,hotkey,ipc})、
 │                         # アイコン LRU(icon_lru)、IPC クライアント(ipc_client)、テーマ(theme)
 └── src/
-    └── main.rs           # CLI 引数解釈、単一インスタンス制御、--daemon / --ui 振り分け
+    └── main.rs           # CLI 引数解釈、単一インスタンス制御、--daemon / --ui / --settings 振り分け
 ```
 
 ### 依存の向きと 4 プロバイダ統合
@@ -68,7 +79,7 @@ kasumi/
 - `kasumi-core`: 他のワークスペースクレートに依存しない純粋ロジック層。
 - `kasumi-platform`: `kasumi-core` のモデル型のみを参照し、OS API をトレイト背後に隠蔽する。
 - `kasumi-daemon`: `kasumi-core` と `kasumi-platform` に依存する（`kasumi-ui` には依存しない）。内部で `AppProvider`、`CalcProvider`、`WebProvider`、`SystemProvider` の 4 プロバイダを保持し、クエリ受信時に各プロバイダの結果をスコア順に統合して `max_results` 件へ切り詰める（通常候補が存在する場合は `WebProvider` の低スコアフォールバック候補を自動抑制する）。
-- `kasumi-ui`: `kasumi-core`（IPC フレーム・DTO・検索ハイライト補助）と `kasumi-platform` の `WindowHelper` のみに依存する。
+- `kasumi-ui`: `kasumi-core`（IPC フレーム・DTO・設定永続化・検索ハイライト補助）と `kasumi-platform`（`WindowHelper`、`DialogHelper`、`trim_working_set`、`atomic_write_file` 等）のみに依存する。
 
 ## 4. コアトレイトとデータ構造（`kasumi-core`）
 
@@ -141,21 +152,30 @@ pub enum ExecuteOutcome {
 ## 5. IPC プロトコル
 
 - **トランスポート:**
-  - Windows: Named Pipe（`\\.\pipe\kasumi-ipc-<サニタイズ済みユーザー名>`）
-  - Unix / macOS: Unix Domain Socket（`<temp_dir>/kasumi-<サニタイズ済みユーザー名>.sock`）
-- **フレーミングとシリアライズ:** 4 バイト Big-Endian 長さヘッダ（最大フレーム上限 `16 MiB`）+ `postcard` バイナリシリアライズ。
+  - Windows: Named Pipe（`\\.\pipe\kasumi-ipc-<token>`）
+  - Unix / macOS: Unix Domain Socket（`<temp_dir>/kasumi-<token>.sock`）
+- **フレーミングとシリアライズ:** 4 バイト Big-Endian 長さヘッダ（最大フレーム上限 `256 KiB`）+ `postcard` バイナリシリアライズ。
+- **セッション分離と管理コマンド経路:**
+  - 常駐検索 UI（`--ui`）のみが接続直後に `RegisterUi` を送り、双方向セッションとして `UiManager` に登録される。
+  - ワンショット CLI（`--show` / `--toggle`）やオンデマンド設定 GUI（`--settings`）からの管理コマンド（`ReloadConfig` / `GetDaemonStatus` / `RebuildIndex` / `OpenSettings`）は `RegisterUi` を送らずに `IpcServer` ⇄ `control_task`（`DaemonControlRequest` チャネル）経由で処理・応答し、完了後に接続を閉じる。これにより、プリウォーム中・待機中の `--ui` セッションを一切切断・上書きしない。
 - **メッセージ一覧:**
-  - **UI / CLI → Daemon (`UiToDaemon`):**
-    - `RegisterUi`: 常駐 UI プロセスとしてのセッション登録（ワンショット CLI と区別）
+  - **UI / CLI / 設定 GUI → Daemon (`UiToDaemon`):**
+    - `RegisterUi`: 常駐 UI プロセスとしてのセッション登録（ワンショット接続と区別）
     - `TriggerShow` / `TriggerToggle`: CLI や二重起動からの表示・トグル要求
     - `Search { seq, query }`: 単調増加 `seq` 付きの検索要求（古い応答による画面上書きを防止）
     - `Execute { item_id, action_id, query }`: アクション実行要求（クエリ学習用に `query` を同梱）
     - `WindowHidden` / `ShutdownNotice` / `Ping`
-  - **Daemon → UI (`DaemonToUi`):**
-    - `Show` / `Hide`: ウィンドウ表示・非表示指示
+    - `ReloadConfig`: `config.toml` の即時リロードを要求し、`ConfigReloadResult` を受け取るワンショット管理コマンド
+    - `GetDaemonStatus`: 現在のホットキー状態・自動起動状態・スキャン状態を取得し、`DaemonStatus` を受け取るワンショット管理コマンド
+    - `RebuildIndex`: アプリインデックスの即時再構築をトリガーするワンショット管理コマンド
+    - `OpenSettings`: オンデマンド設定 GUI（`--settings`）の起動を要求する管理コマンド
+  - **Daemon → UI / 設定 GUI (`DaemonToUi`):**
+    - `Show` / `Refocus` / `Hide` / `Quit`: ウィンドウ表示・再フォーカス・非表示・終了指示
     - `SearchResults { seq, items }`: スコア順マージ済みの検索結果
     - `ExecuteResult { outcome }` / `ExecuteError { message }`: 実行完了通知またはインラインエラー表示用メッセージ
-    - `ConfigUpdated { ui_idle_timeout_secs, reset_ime_on_show, monitor_policy }`: 起動時およびホットリロード時の UI 設定同期
+    - `ConfigUpdated { ui_idle_timeout_secs, reset_ime_on_show, monitor_policy, theme, ui_trim_after_secs }`: 起動時およびホットリロード時の UI 設定同期
+    - `ConfigReloadResult { ok, hotkey_label, hotkey_conflict, autostart_synced, rescan_triggered, error }`: `ReloadConfig` の適用結果サマリー
+    - `DaemonStatus { hotkey_label, hotkey_conflict, autostart_enabled, is_scanning }`: `GetDaemonStatus` への現在ステータス応答
     - `Pong`
 
 ## 6. 検索・Frecency・Query-Item Affinity 設計
@@ -188,4 +208,12 @@ SQLite は `rusqlite` を WAL モード（`PRAGMA journal_mode = WAL; PRAGMA syn
 ### アイコンキャッシュと UI LRU
 - スキャン・差分検出時にバックグラウンドで `64x64` PNG を抽出し、`%LOCALAPPDATA%\kasumi\icons\<hash>.png` へ保存して UI には `IconRef::CachePath` のみを送る。
 - UI プロセス側は容量 64 件・1 ファイル上限 2 MiB（TOCTOU サイズガード付き）の `IconLruCache` で表示対象のみ遅延デコードする。
-- ウィンドウ非表示時は `trim_to(16)` で直近 16 件のハンドルのみ残し、併せて空クエリの検索結果を先行リクエストしておくことで、待機メモリを抑えながら次回表示初フレームでのアイコン欠け・ちらつきを防ぐ。
+- ウィンドウ非表示時は `trim_to(16)` で直近 16 件のハンドルのみ残し、併せて空クエリの検索結果を先行リクエストしておくことで、待機メモリを抑えながら次回表示初フレームでのアイコン欠け・ちらつきを防ぐ。その後、アイドル Stage 1（`ui_trim_after_secs`、既定 60 秒）到達時にキャッシュを全解放し、`trim_working_set()` で物理メモリを OS へ返却する。
+
+## 8. 設定永続化とホットリロード
+
+設定 GUI（`--settings`）および手動編集による `config.toml` の変更を安全かつ無停止で反映するため、以下の永続化・リロード設計を採用する。
+
+- **コメント保持パッチ（`toml_edit`）:** `kasumi-core` の `render_updated_config_toml` および `save_config_preserving_comments` により、既存の `config.toml` を `toml_edit::DocumentMut` としてパースし、ユーザーのコメント・空行・書式（decor）を保持したまま変更値のみを上書きする。既存ファイルに TOML 構文破損がある場合は、元の内容を `<path>.bak` へ退避した上で既定テンプレートから安全に再生成する。
+- **原子的置換:** ファイル書き込みは同一ディレクトリ内の一時ファイル作成＋`sync_all()`＋原子的リネーム（Windows では `atomic_write_file` 経由の `MoveFileExW`）で行い、書き込み途中のクラッシュや同時読み込みによる設定ファイル破損を防ぐ。
+- **新ホットキー競合時の自動ロールバック:** `ReloadConfig` またはファイル監視によるホットリロードでホットキー変更が要求された際、新しいホットキーの登録が `PlatformError::HotkeyConflict` 等で失敗した場合は、直前まで有効だった旧ホットキーの登録を自動的にロールバック・復元する。リロード結果は `DaemonToUi::ConfigReloadResult` として設定 GUI へ返却され、トレイ状態とあわせて競合を即座に通知する。

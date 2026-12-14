@@ -56,6 +56,7 @@ pub trait AutostartManager: Send + Sync {
 
 pub enum TrayAction {
     OpenLauncher,
+    OpenSettings,
     RebuildIndex,
     OpenConfig,
     ReloadConfig,
@@ -95,7 +96,13 @@ pub trait Updater: Send + Sync {
         current_exe: &Path,
     ) -> Result<(), PlatformError>;
 }
+
+pub trait DialogHelper: Send + Sync {
+    fn pick_folder(&self, title: &str) -> Result<Option<PathBuf>, PlatformError>;
+}
 ```
+
+- トレイト群に加えて、クロスプラットフォーム補助関数として `trim_working_set()`（未使用物理メモリの OS 返却）と `atomic_write_file()`（一時ファイル＋`sync_all`＋原子的置換）をクレートルートに提供する。
 
 - `HotkeySpec` は `"Alt+Space"` や `"Ctrl+Shift+K"` に加え、JIS キーボードの `"Muhenkan"`（`NonConvert`）・`"Henkan"`（`Convert`）・`"Kana"` 単体および修飾キー組み合わせ、さらに `"Ctrl++"` のような末尾 `+` キーを正規化してパースする。ホットキー競合は `PlatformError::HotkeyConflict` として区別する。
 - `crates/kasumi-platform/src/windows/` に Windows 本実装を置き、`macos/` および `unix_stub/` には他 OS 上でのビルド・単体テスト・クロス検証を通すためのスタブ実装を置く。
@@ -126,8 +133,8 @@ Windows API の呼び出しには Microsoft 公式の `windows` クレート（`
 
 ### 2.3 グローバルホットキーとシステムトレイ
 - **ホットキー待機:** 非表示のメッセージ専用ウィンドウ（`HWND_MESSAGE`）で `RegisterHotKey` と `GetMessageW` ループを回し、待機時 CPU 0.0% を維持する。低レベルキーボードフック（`WH_KEYBOARD_LL`）は使わない。JIS キーの `VK_NONCONVERT`（無変換）・`VK_CONVERT`（変換）・`VK_KANA` にも対応する。
-- **競合検知と通知:** 他アプリが同じキーを占有している場合は `PlatformError::HotkeyConflict` を返し、デーモンは終了せず常駐を継続する。システムトレイ（`Shell_NotifyIconW`）の `NIF_INFO` 通知で競合を知らせ、メニューとツールチップにも競合警告を表示する。
-- **動的トレイメニュー:** `TrayHandle::update_state` により、現在のホットキー表記、スキャン実行中ステータス、自動起動のチェック状態、バージョン番号をコンテキストメニューへ動的に反映する。
+- **競合検知と通知:** 他アプリが同じキーを占有している場合は `PlatformError::HotkeyConflict` を返し、デーモンは終了せず常駐を継続する。システムトレイ（`Shell_NotifyIconW`）の `NIF_INFO` 警告バルーン通知で競合を知らせ、メニューとツールチップにも競合警告を表示する。警告バルーンがクリックされた際（`NIN_BALLOONUSERCLICK`）は `TrayAction::OpenSettings` を発火して設定 GUI へ直接遷移する。
+- **動的トレイメニューと設定 GUI 連携:** `TrayHandle::update_state` により、現在のホットキー表記、スキャン実行中ステータス、自動起動のチェック状態、バージョン番号をコンテキストメニューへ動的に反映する。メニューには `TrayAction::OpenSettings` に対応する「設定...」項目を備え、オンデマンド設定 GUI（`kasumi.exe --settings`）を即座に開ける。
 
 ### 2.4 ウィンドウ配置・DWM 外観・フォーカス・IME 制御
 - **ツールウィンドウ化と Win11 角丸:** 拡張スタイルに `WS_EX_TOOLWINDOW` を付与（`WS_EX_APPWINDOW` を除去）してタスクバーから隠し、`DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)` を適用して Windows 11 ネイティブの角丸とシステムシャドウを有効にする。
@@ -154,6 +161,15 @@ Windows API の呼び出しには Microsoft 公式の `windows` クレート（`
 - **導入形態に応じた自動更新:**
   - **インストーラー環境（同ディレクトリに `unins000.exe` が存在）:** 非表示バッチ経由で `kasumi-setup-x86_64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART` を起動し、現在のデーモンをクリーンシャットダウンした上で上書き更新後に `--daemon` で再起動する。
   - **ポータブル環境:** `tar.exe -xf` で新バイナリを展開し、非表示バッチと現行 `kasumi.exe` の `.exe.old` リネーム退避によって実行中ロックを回避して差し替え、`--daemon` で再起動する（残った `kasumi.exe.old` は次回起動冒頭の `cleanup_old_executable()` で自動削除する）。
+
+### 2.8 Working Set 解放と原子的ファイル書き込み
+- **Working Set 解放（`trim_working_set()`）:** `crates/kasumi-platform/src/windows/process.rs` で Win32 `EmptyWorkingSet(GetCurrentProcess())` を呼び出し、失敗時は `SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX)` へフォールバックする。UI プロセスのアイドル Stage 1（`ui_trim_after_secs` 到達時）などで未使用の物理メモリを OS へ返却するために使用する（非 Windows では no-op）。
+- **原子的ファイル書き込み（`atomic_write_file()`）:** 対象ファイルと同一ディレクトリに一時ファイル（`<filename>.tmp.<pid>.<seq>`）を作成してデータを書き込み、`File::sync_all()` でディスクへフラッシュした上で、Windows では `replace_file_atomic()`（Win32 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`、一時的な共有ロック等を想定し最大 3 回リトライ）によって原子的に置換する。リトライ失敗時は一時ファイルを削除してクリーンアップする。
+
+### 2.9 ネイティブフォルダ選択ダイアログ（`DialogHelper::pick_folder()`）
+- `crates/kasumi-platform/src/windows/dialog.rs`（`WindowsDialogHelper`）で、外部クレートを追加せず Win32 COM の `IFileOpenDialog` を直接利用してネイティブのフォルダ選択ダイアログを表示する。
+- ダイアログオプションに `FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM` を設定し、`IShellItem::GetDisplayName(SIGDN_FILESYSPATH)` から選択パスを取得する。ユーザーによるキャンセル（`ERROR_CANCELLED`）時はエラーとせず `Ok(None)` を返す。
+- COM STA 初期化（`CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)`）および返却文字列（`PWSTR` の `CoTaskMemFree`）はそれぞれ専用 RAII ガードで管理し、リソースリークを防止する。
 
 ## 3. macOS 実装メモ（Tier 2 / v0.2 以降）
 
