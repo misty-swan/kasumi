@@ -21,6 +21,7 @@ kasumi-ui = { path = "crates/kasumi-ui" }
 
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+toml_edit = "0.22"
 postcard = { version = "1", features = ["alloc"] }
 thiserror = "2"
 tracing = "0.1"

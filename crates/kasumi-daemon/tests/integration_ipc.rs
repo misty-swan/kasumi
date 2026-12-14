@@ -5,12 +5,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kasumi_core::db::Database;
 use kasumi_core::ipc::{read_frame, write_frame, DaemonToUi, UiToDaemon};
 use kasumi_core::model::{AppEntry, AppSource, ExecuteOutcome, Provider, ACTION_LAUNCH};
-use kasumi_daemon::ipc_server::IpcServer;
+use kasumi_daemon::ipc_server::{
+    DaemonControlRequest, DaemonStatusInfo, IpcServer, ReloadOutcome,
+};
 use kasumi_daemon::provider::{AppProvider, CalcProvider};
 use kasumi_daemon::send_cli_command_to_endpoint;
 use kasumi_daemon::ui_manager::UiManager;
 use kasumi_platform::{AppLauncher, PlatformError};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Default)]
 struct MockLauncher {
@@ -401,6 +403,144 @@ async fn ipc_e2e_query_item_affinity_learning() {
     let _ = shutdown_tx.send(true);
     drop(stream);
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&endpoint);
+}
+
+#[tokio::test]
+async fn ipc_e2e_control_commands_do_not_detach_prewarmed_ui() {
+    let endpoint = unique_endpoint();
+    let providers: Vec<Arc<dyn Provider>> = Vec::new();
+    let ui_manager = Arc::new(UiManager::new(kasumi_platform::default_window_helper()));
+    let (control_tx, mut control_rx) = mpsc::channel::<DaemonControlRequest>(16);
+    let server = Arc::new(
+        IpcServer::new(Arc::new(providers), ui_manager, 10).with_control_tx(control_tx),
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_endpoint = endpoint.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run_on_endpoint(&server_endpoint, shutdown_rx).await;
+    });
+
+    let rebuild_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let open_settings_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rebuild_count_clone = Arc::clone(&rebuild_count);
+    let open_settings_count_clone = Arc::clone(&open_settings_count);
+
+    let control_task = tokio::spawn(async move {
+        while let Some(req) = control_rx.recv().await {
+            match req {
+                DaemonControlRequest::ReloadConfig { reply } => {
+                    let _ = reply.send(ReloadOutcome {
+                        ok: true,
+                        hotkey_label: "Alt+Space".to_string(),
+                        hotkey_conflict: false,
+                        autostart_synced: true,
+                        rescan_triggered: true,
+                        error: None,
+                    });
+                }
+                DaemonControlRequest::GetDaemonStatus { reply } => {
+                    let _ = reply.send(DaemonStatusInfo {
+                        hotkey_label: "Alt+Space".to_string(),
+                        hotkey_conflict: false,
+                        autostart_enabled: true,
+                        is_scanning: false,
+                    });
+                }
+                DaemonControlRequest::RebuildIndex => {
+                    rebuild_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                DaemonControlRequest::OpenSettings => {
+                    open_settings_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+    });
+
+    // Attach persistent warm UI session via RegisterUi
+    let mut ui_stream = connect_client(&endpoint).await;
+    write_frame(&mut ui_stream, &UiToDaemon::RegisterUi)
+        .await
+        .unwrap();
+    let initial_cfg: Option<DaemonToUi> = read_frame(&mut ui_stream).await.unwrap();
+    assert!(matches!(
+        initial_cfg,
+        Some(DaemonToUi::ConfigUpdated {
+            ui_trim_after_secs: 60,
+            ..
+        })
+    ));
+
+    // 1. One-shot ReloadConfig
+    {
+        let mut s = connect_client(&endpoint).await;
+        write_frame(&mut s, &UiToDaemon::ReloadConfig).await.unwrap();
+        assert_eq!(
+            read_frame::<_, DaemonToUi>(&mut s).await.unwrap(),
+            Some(DaemonToUi::ConfigReloadResult {
+                ok: true,
+                hotkey_label: "Alt+Space".to_string(),
+                hotkey_conflict: false,
+                autostart_synced: true,
+                rescan_triggered: true,
+                error: None,
+            })
+        );
+    }
+
+    // 2. One-shot GetDaemonStatus
+    {
+        let mut s = connect_client(&endpoint).await;
+        write_frame(&mut s, &UiToDaemon::GetDaemonStatus)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_frame::<_, DaemonToUi>(&mut s).await.unwrap(),
+            Some(DaemonToUi::DaemonStatus {
+                hotkey_label: "Alt+Space".to_string(),
+                hotkey_conflict: false,
+                autostart_enabled: true,
+                is_scanning: false,
+            })
+        );
+    }
+
+    // 3. One-shot RebuildIndex -> Pong
+    send_cli_command_to_endpoint(&endpoint, UiToDaemon::RebuildIndex)
+        .await
+        .expect("RebuildIndex should return Pong");
+
+    // 4. One-shot OpenSettings -> Pong
+    send_cli_command_to_endpoint(&endpoint, UiToDaemon::OpenSettings)
+        .await
+        .expect("OpenSettings should return Pong");
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(rebuild_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        open_settings_count.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // Warm UI session must still be attached and receive Show
+    send_cli_command_to_endpoint(&endpoint, UiToDaemon::TriggerShow)
+        .await
+        .expect("TriggerShow should push Show to warm UI");
+    let pushed: Option<DaemonToUi> = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_frame::<_, DaemonToUi>(&mut ui_stream),
+    )
+    .await
+    .expect("timeout waiting for Show on warm UI stream")
+    .unwrap();
+    assert_eq!(pushed, Some(DaemonToUi::Show));
+
+    let _ = shutdown_tx.send(true);
+    drop(ui_stream);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    control_task.abort();
     #[cfg(unix)]
     let _ = std::fs::remove_file(&endpoint);
 }

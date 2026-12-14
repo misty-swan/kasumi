@@ -41,6 +41,7 @@ const IDM_RELOAD_CONFIG: usize = 1005;
 const IDM_TOGGLE_AUTOSTART: usize = 1006;
 const IDM_VERSION_INFO: usize = 1007;
 const IDM_CHECK_OR_APPLY_UPDATE: usize = 1008;
+const IDM_OPEN_SETTINGS: usize = 1009;
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("KasumiTrayMessageWindow");
 
@@ -341,7 +342,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 NIN_BALLOONUSERCLICK => {
                     if state.last_notify_was_warning {
-                        (state.on_action)(TrayAction::OpenConfig);
+                        (state.on_action)(TrayAction::OpenSettings);
                     } else {
                         (state.on_action)(TrayAction::OpenLauncher);
                     }
@@ -442,6 +443,8 @@ unsafe fn show_context_menu(
     let _ = AppendMenuW(hmenu, MF_STRING, IDM_OPEN, PCWSTR(open_wide.as_ptr()));
     let _ = SetMenuDefaultItem(hmenu, IDM_OPEN as u32, 0);
 
+    let _ = AppendMenuW(hmenu, MF_STRING, IDM_OPEN_SETTINGS, w!("設定..."));
+
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
     if menu_state.is_scanning {
@@ -526,6 +529,7 @@ unsafe fn show_context_menu(
 
     match cmd.0 as usize {
         IDM_OPEN => on_action(TrayAction::OpenLauncher),
+        IDM_OPEN_SETTINGS => on_action(TrayAction::OpenSettings),
         IDM_REBUILD_INDEX if !menu_state.is_scanning => on_action(TrayAction::RebuildIndex),
         IDM_CONFIG => on_action(TrayAction::OpenConfig),
         IDM_RELOAD_CONFIG => on_action(TrayAction::ReloadConfig),

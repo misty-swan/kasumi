@@ -20,8 +20,8 @@ use raw_window_handle::RawWindowHandle;
 
 use crate::error::PlatformError;
 use crate::traits::{
-    AppLauncher, AppScanner, AutostartManager, HotkeyHandle, HotkeyListener, HotkeySpec,
-    IconExtractor, TrayAction, TrayHandle, TrayIcon, Updater, WindowHelper,
+    AppLauncher, AppScanner, AutostartManager, DialogHelper, HotkeyHandle, HotkeyListener,
+    HotkeySpec, IconExtractor, TrayAction, TrayHandle, TrayIcon, Updater, WindowHelper,
 };
 
 /// Stub application scanner for macOS.
@@ -264,6 +264,24 @@ impl Updater for MacosUpdater {
     ) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported(
             "MacosUpdater::download_and_spawn_update is not implemented in v0.1".to_string(),
+        ))
+    }
+}
+
+/// Stub dialog helper for macOS.
+#[derive(Debug, Default)]
+pub struct MacosDialogHelper;
+
+impl MacosDialogHelper {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl DialogHelper for MacosDialogHelper {
+    fn pick_folder(&self, _title: &str) -> Result<Option<PathBuf>, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "MacosDialogHelper::pick_folder is not implemented in v0.1".to_string(),
         ))
     }
 }

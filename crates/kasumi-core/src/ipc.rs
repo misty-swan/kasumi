@@ -24,6 +24,10 @@ pub enum UiToDaemon {
     WindowHidden,
     ShutdownNotice,
     Ping,
+    ReloadConfig,
+    GetDaemonStatus,
+    RebuildIndex,
+    OpenSettings,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -41,8 +45,24 @@ pub enum DaemonToUi {
         monitor_policy: MonitorPolicy,
         #[serde(default)]
         theme: ThemePreference,
+        #[serde(default)]
+        ui_trim_after_secs: u64,
     },
     Pong,
+    ConfigReloadResult {
+        ok: bool,
+        hotkey_label: String,
+        hotkey_conflict: bool,
+        autostart_synced: bool,
+        rescan_triggered: bool,
+        error: Option<String>,
+    },
+    DaemonStatus {
+        hotkey_label: String,
+        hotkey_conflict: bool,
+        autostart_enabled: bool,
+        is_scanning: bool,
+    },
 }
 
 /// Derives a deterministic, collision-resistant per-user token safe for Windows
@@ -85,6 +105,11 @@ pub fn user_instance_token() -> String {
 /// Returns the per-user single-instance daemon mutex name (`kasumi-daemon-<token>`).
 pub fn daemon_mutex_name() -> String {
     format!("kasumi-daemon-{}", user_instance_token())
+}
+
+/// Returns the per-user single-instance settings window mutex name (`kasumi-settings-<token>`).
+pub fn settings_mutex_name() -> String {
+    format!("kasumi-settings-{}", user_instance_token())
 }
 
 /// Returns the platform-specific IPC endpoint name/path.
@@ -253,10 +278,62 @@ mod tests {
                 reset_ime_on_show: true,
                 monitor_policy: MonitorPolicy::ActiveWindow,
                 theme: ThemePreference::System,
+                ui_trim_after_secs: 60,
             },
         ] {
             let f = encode_frame(&dmsg).unwrap();
             assert_eq!(decode_frame::<DaemonToUi>(&f[4..]).unwrap(), dmsg);
         }
+    }
+
+    #[test]
+    fn roundtrip_settings_and_daemon_status_variants() {
+        for msg in [
+            UiToDaemon::ReloadConfig,
+            UiToDaemon::GetDaemonStatus,
+            UiToDaemon::RebuildIndex,
+            UiToDaemon::OpenSettings,
+        ] {
+            let f = encode_frame(&msg).unwrap();
+            assert_eq!(decode_frame::<UiToDaemon>(&f[4..]).unwrap(), msg);
+        }
+
+        for dmsg in [
+            DaemonToUi::ConfigReloadResult {
+                ok: true,
+                hotkey_label: "Ctrl+Space".to_string(),
+                hotkey_conflict: false,
+                autostart_synced: true,
+                rescan_triggered: true,
+                error: None,
+            },
+            DaemonToUi::ConfigReloadResult {
+                ok: false,
+                hotkey_label: "Alt+Space".to_string(),
+                hotkey_conflict: true,
+                autostart_synced: false,
+                rescan_triggered: false,
+                error: Some("ホットキー登録競合".to_string()),
+            },
+            DaemonToUi::DaemonStatus {
+                hotkey_label: "Alt+Space".to_string(),
+                hotkey_conflict: false,
+                autostart_enabled: true,
+                is_scanning: true,
+            },
+            DaemonToUi::ConfigUpdated {
+                ui_idle_timeout_secs: 1800,
+                reset_ime_on_show: false,
+                monitor_policy: MonitorPolicy::Primary,
+                theme: ThemePreference::Light,
+                ui_trim_after_secs: 0,
+            },
+        ] {
+            let f = encode_frame(&dmsg).unwrap();
+            assert_eq!(decode_frame::<DaemonToUi>(&f[4..]).unwrap(), dmsg);
+        }
+
+        let mutex = settings_mutex_name();
+        assert_eq!(mutex, format!("kasumi-settings-{}", user_instance_token()));
     }
 }

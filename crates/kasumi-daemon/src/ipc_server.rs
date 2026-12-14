@@ -8,15 +8,48 @@ use kasumi_core::error::CoreError;
 use kasumi_core::ipc::{ipc_endpoint, read_frame, write_frame, DaemonToUi, UiToDaemon};
 use kasumi_core::model::{ExecuteOutcome, Provider, SearchContext, SearchItem};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::ui_manager::UiManager;
+
+/// 設定リロードの結果サマリー。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadOutcome {
+    pub ok: bool,
+    pub hotkey_label: String,
+    pub hotkey_conflict: bool,
+    pub autostart_synced: bool,
+    pub rescan_triggered: bool,
+    pub error: Option<String>,
+}
+
+/// デーモンの現在ステータス。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonStatusInfo {
+    pub hotkey_label: String,
+    pub hotkey_conflict: bool,
+    pub autostart_enabled: bool,
+    pub is_scanning: bool,
+}
+
+/// IPC サーバーからデーモン制御タスクへ送られる管理リクエスト。
+pub enum DaemonControlRequest {
+    ReloadConfig {
+        reply: oneshot::Sender<ReloadOutcome>,
+    },
+    GetDaemonStatus {
+        reply: oneshot::Sender<DaemonStatusInfo>,
+    },
+    RebuildIndex,
+    OpenSettings,
+}
 
 /// UI プロセスおよびワンショット CLI とのバイナリ IPC 通信を受け持つサーバー。
 pub struct IpcServer {
     providers: Arc<Vec<Arc<dyn Provider>>>,
     ui_manager: Arc<UiManager>,
     max_results: Arc<AtomicUsize>,
+    control_tx: Option<mpsc::Sender<DaemonControlRequest>>,
 }
 
 impl IpcServer {
@@ -30,7 +63,14 @@ impl IpcServer {
             providers,
             ui_manager,
             max_results: Arc::new(AtomicUsize::new(max_results)),
+            control_tx: None,
         }
+    }
+
+    /// デーモン制御チャネルを設定する。
+    pub fn with_control_tx(mut self, control_tx: mpsc::Sender<DaemonControlRequest>) -> Self {
+        self.control_tx = Some(control_tx);
+        self
     }
 
     /// 検索結果の最大返却件数を動的に更新する（設定ホットリロード用）。
@@ -86,8 +126,9 @@ impl IpcServer {
                     let providers = Arc::clone(&self.providers);
                     let ui_manager = Arc::clone(&self.ui_manager);
                     let max_results = Arc::clone(&self.max_results);
+                    let control_tx = self.control_tx.clone();
                     tokio::spawn(async move {
-                        handle_connection(connected, providers, ui_manager, max_results).await;
+                        handle_connection(connected, providers, ui_manager, max_results, control_tx).await;
                     });
                 }
             }
@@ -143,8 +184,9 @@ impl IpcServer {
                             let providers = Arc::clone(&self.providers);
                             let ui_manager = Arc::clone(&self.ui_manager);
                             let max_results = Arc::clone(&self.max_results);
+                            let control_tx = self.control_tx.clone();
                             tokio::spawn(async move {
-                                handle_connection(stream, providers, ui_manager, max_results).await;
+                                handle_connection(stream, providers, ui_manager, max_results, control_tx).await;
                             });
                         }
                         Err(err) => {
@@ -166,6 +208,7 @@ async fn handle_connection<S>(
     providers: Arc<Vec<Arc<dyn Provider>>>,
     ui_manager: Arc<UiManager>,
     max_results: Arc<AtomicUsize>,
+    control_tx: Option<mpsc::Sender<DaemonControlRequest>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -265,6 +308,114 @@ async fn handle_connection<S>(
                 break;
             }
             UiToDaemon::Ping => {
+                if tx.send(DaemonToUi::Pong).await.is_err() {
+                    break;
+                }
+            }
+            UiToDaemon::ReloadConfig => {
+                let reply = if let Some(ref ctrl) = control_tx {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    if ctrl
+                        .send(DaemonControlRequest::ReloadConfig { reply: reply_tx })
+                        .await
+                        .is_ok()
+                    {
+                        match reply_rx.await {
+                            Ok(outcome) => DaemonToUi::ConfigReloadResult {
+                                ok: outcome.ok,
+                                hotkey_label: outcome.hotkey_label,
+                                hotkey_conflict: outcome.hotkey_conflict,
+                                autostart_synced: outcome.autostart_synced,
+                                rescan_triggered: outcome.rescan_triggered,
+                                error: outcome.error,
+                            },
+                            Err(_) => DaemonToUi::ConfigReloadResult {
+                                ok: false,
+                                hotkey_label: String::new(),
+                                hotkey_conflict: false,
+                                autostart_synced: false,
+                                rescan_triggered: false,
+                                error: Some("デーモンからのリロード応答を受信できませんでした".to_string()),
+                            },
+                        }
+                    } else {
+                        DaemonToUi::ConfigReloadResult {
+                            ok: false,
+                            hotkey_label: String::new(),
+                            hotkey_conflict: false,
+                            autostart_synced: false,
+                            rescan_triggered: false,
+                            error: Some("デーモン制御チャネルが閉じられています".to_string()),
+                        }
+                    }
+                } else {
+                    DaemonToUi::ConfigReloadResult {
+                        ok: false,
+                        hotkey_label: String::new(),
+                        hotkey_conflict: false,
+                        autostart_synced: false,
+                        rescan_triggered: false,
+                        error: Some("デーモン制御チャネルが未接続です".to_string()),
+                    }
+                };
+                if tx.send(reply).await.is_err() {
+                    break;
+                }
+            }
+            UiToDaemon::GetDaemonStatus => {
+                let reply = if let Some(ref ctrl) = control_tx {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    if ctrl
+                        .send(DaemonControlRequest::GetDaemonStatus { reply: reply_tx })
+                        .await
+                        .is_ok()
+                    {
+                        match reply_rx.await {
+                            Ok(status) => DaemonToUi::DaemonStatus {
+                                hotkey_label: status.hotkey_label,
+                                hotkey_conflict: status.hotkey_conflict,
+                                autostart_enabled: status.autostart_enabled,
+                                is_scanning: status.is_scanning,
+                            },
+                            Err(_) => DaemonToUi::DaemonStatus {
+                                hotkey_label: String::new(),
+                                hotkey_conflict: false,
+                                autostart_enabled: false,
+                                is_scanning: false,
+                            },
+                        }
+                    } else {
+                        DaemonToUi::DaemonStatus {
+                            hotkey_label: String::new(),
+                            hotkey_conflict: false,
+                            autostart_enabled: false,
+                            is_scanning: false,
+                        }
+                    }
+                } else {
+                    DaemonToUi::DaemonStatus {
+                        hotkey_label: String::new(),
+                        hotkey_conflict: false,
+                        autostart_enabled: false,
+                        is_scanning: false,
+                    }
+                };
+                if tx.send(reply).await.is_err() {
+                    break;
+                }
+            }
+            UiToDaemon::RebuildIndex => {
+                if let Some(ref ctrl) = control_tx {
+                    let _ = ctrl.try_send(DaemonControlRequest::RebuildIndex);
+                }
+                if tx.send(DaemonToUi::Pong).await.is_err() {
+                    break;
+                }
+            }
+            UiToDaemon::OpenSettings => {
+                if let Some(ref ctrl) = control_tx {
+                    let _ = ctrl.try_send(DaemonControlRequest::OpenSettings);
+                }
                 if tx.send(DaemonToUi::Pong).await.is_err() {
                     break;
                 }

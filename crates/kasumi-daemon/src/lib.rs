@@ -32,8 +32,9 @@ use tokio::sync::{mpsc, watch};
 
 use crate::icon_cache::IconCacheManager;
 use crate::ipc_server::IpcServer;
+pub use crate::ipc_server::{DaemonControlRequest, DaemonStatusInfo, ReloadOutcome};
 use crate::provider::{AppProvider, CalcProvider, SystemCommand, SystemProvider, WebProvider};
-use crate::ui_manager::UiManager;
+use crate::ui_manager::{spawn_settings_process, UiManager};
 
 const RESCAN_DEBOUNCE: Duration = Duration::from_millis(750);
 const MAX_RESCAN_DEBOUNCE: Duration = Duration::from_secs(3);
@@ -337,11 +338,11 @@ pub async fn run_daemon_with_options(
         Arc::clone(&web_provider) as Arc<dyn Provider>,
         system_provider as Arc<dyn Provider>,
     ]);
-    let ipc_server = Arc::new(IpcServer::new(
-        providers,
-        Arc::clone(&ui_manager),
-        config.max_results,
-    ));
+    let (control_tx, mut control_rx) = mpsc::channel::<DaemonControlRequest>(16);
+    let ipc_server = Arc::new(
+        IpcServer::new(providers, Arc::clone(&ui_manager), config.max_results)
+            .with_control_tx(control_tx),
+    );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let scan_in_progress = Arc::new(AtomicBool::new(false));
@@ -592,6 +593,7 @@ pub async fn run_daemon_with_options(
     let control_task = {
         let ctx = ControlContext {
             config_path: resolved_config_path.clone(),
+            config_path_arg: options.config_path.clone(),
             shared: Arc::clone(&shared_state),
             ui_manager: Arc::clone(&ui_manager),
             ipc_server: Arc::clone(&ipc_server),
@@ -633,6 +635,32 @@ pub async fn run_daemon_with_options(
                             break;
                         }
                     }
+                    Some(req) = control_rx.recv() => {
+                        match req {
+                            DaemonControlRequest::ReloadConfig { reply } => {
+                                let outcome = reload_config_if_changed(&ctx, false).await;
+                                let _ = reply.send(outcome);
+                            }
+                            DaemonControlRequest::GetDaemonStatus { reply } => {
+                                let status = {
+                                    let guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                                    DaemonStatusInfo {
+                                        hotkey_label: guard.hotkey_label.clone(),
+                                        hotkey_conflict: guard.hotkey_conflict,
+                                        autostart_enabled: guard.autostart_enabled,
+                                        is_scanning: guard.is_scanning,
+                                    }
+                                };
+                                let _ = reply.send(status);
+                            }
+                            DaemonControlRequest::RebuildIndex => {
+                                let _ = ctx.rescan_tx.try_send(());
+                            }
+                            DaemonControlRequest::OpenSettings => {
+                                handle_tray_action(&ctx, TrayAction::OpenSettings).await;
+                            }
+                        }
+                    }
                     Some(sys_cmd) = sys_cmd_rx.recv() => {
                         match sys_cmd {
                             SystemCommand::CheckUpdate => {
@@ -643,6 +671,7 @@ pub async fn run_daemon_with_options(
                             }
                             other => {
                                 let mapped = match other {
+                                    SystemCommand::OpenSettings => TrayAction::OpenSettings,
                                     SystemCommand::OpenConfig => TrayAction::OpenConfig,
                                     SystemCommand::ReloadConfig => TrayAction::ReloadConfig,
                                     SystemCommand::RebuildIndex => TrayAction::RebuildIndex,
@@ -661,7 +690,7 @@ pub async fn run_daemon_with_options(
                     }
                     () = sleep_fut => {
                         cfg_debounce = None;
-                        reload_config_if_changed(&ctx, true).await;
+                        let _ = reload_config_if_changed(&ctx, true).await;
                     }
                 }
             }
@@ -723,6 +752,7 @@ pub async fn run_daemon_with_options(
 
 struct ControlContext {
     config_path: PathBuf,
+    config_path_arg: Option<PathBuf>,
     shared: Arc<Mutex<SharedDaemonState>>,
     ui_manager: Arc<UiManager>,
     ipc_server: Arc<IpcServer>,
@@ -748,6 +778,13 @@ async fn handle_tray_action(ctx: &ControlContext, action: TrayAction) -> bool {
             ctx.ui_manager.show_launcher().await;
             false
         }
+        TrayAction::OpenSettings => {
+            if let Err(err) = spawn_settings_process(ctx.config_path_arg.as_deref()) {
+                tracing::warn!(error = %err, "failed to spawn settings GUI process");
+                notify_tray(&ctx.shared, "Kasumi 設定ウィンドウ", &err, true);
+            }
+            false
+        }
         TrayAction::RebuildIndex => {
             let _ = ctx.rescan_tx.try_send(());
             false
@@ -771,7 +808,7 @@ async fn handle_tray_action(ctx: &ControlContext, action: TrayAction) -> bool {
             false
         }
         TrayAction::ReloadConfig => {
-            reload_config_if_changed(ctx, false).await;
+            let _ = reload_config_if_changed(ctx, false).await;
             false
         }
         TrayAction::ToggleAutostart => {
@@ -800,12 +837,12 @@ async fn handle_tray_action(ctx: &ControlContext, action: TrayAction) -> bool {
 }
 
 fn toggle_autostart(ctx: &ControlContext) {
-    let current = ctx
-        .shared
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .autostart_enabled;
+    let (current, mut next_config) = {
+        let guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.autostart_enabled, guard.config.clone())
+    };
     let target = !current;
+    next_config.autostart = target;
 
     let res = if target {
         std::env::current_exe()
@@ -817,7 +854,7 @@ fn toggle_autostart(ctx: &ControlContext) {
 
     match res {
         Ok(()) => {
-            let updated_raw = update_autostart_in_file(&ctx.config_path, target);
+            let updated_raw = update_autostart_in_file(&ctx.config_path, &next_config);
             let mut guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.autostart_enabled = target;
             guard.config.autostart = target;
@@ -839,55 +876,61 @@ fn toggle_autostart(ctx: &ControlContext) {
     }
 }
 
-fn update_autostart_in_file(path: &Path, enabled: bool) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let mut lines: Vec<String> = Vec::new();
-    let mut replaced = false;
-    let mut in_section = false;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && !replaced && !in_section {
-            lines.push(format!("autostart = {enabled}"));
-            replaced = true;
-            in_section = true;
-        } else if trimmed.starts_with('[') {
-            in_section = true;
+fn update_autostart_in_file(path: &Path, config: &Config) -> Option<String> {
+    let existing = std::fs::read_to_string(path).ok();
+    let rendered = match kasumi_core::render_updated_config_toml(existing.as_deref(), config) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to render updated config.toml for autostart toggle"
+            );
+            return None;
         }
-
-        if !in_section && !replaced {
-            if let Some(rest) = trimmed.strip_prefix("autostart") {
-                if rest.trim_start().starts_with('=') {
-                    lines.push(format!("autostart = {enabled}"));
-                    replaced = true;
-                    continue;
-                }
-            }
-        }
-        lines.push(line.to_string());
+    };
+    if let Err(err) = kasumi_platform::atomic_write_file(path, rendered.as_bytes()) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to atomically write config.toml for autostart toggle"
+        );
+        return None;
     }
-
-    if !replaced {
-        lines.push(format!("autostart = {enabled}"));
-    }
-    let mut next = lines.join("\n");
-    next.push('\n');
-    std::fs::write(path, &next).ok()?;
-    Some(next)
+    Some(rendered)
 }
 
-async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) {
+async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) -> ReloadOutcome {
     let raw_content = std::fs::read_to_string(&ctx.config_path).ok();
     if from_watcher {
         let Some(ref raw) = raw_content else {
-            return;
-        };
-        let unchanged = {
             let guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-            guard.last_config_raw.as_deref() == Some(raw.as_str())
+            return ReloadOutcome {
+                ok: true,
+                hotkey_label: guard.hotkey_label.clone(),
+                hotkey_conflict: guard.hotkey_conflict,
+                autostart_synced: true,
+                rescan_triggered: false,
+                error: None,
+            };
+        };
+        let (unchanged, label, conflict) = {
+            let guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.last_config_raw.as_deref() == Some(raw.as_str()),
+                guard.hotkey_label.clone(),
+                guard.hotkey_conflict,
+            )
         };
         if unchanged {
-            return;
+            return ReloadOutcome {
+                ok: true,
+                hotkey_label: label,
+                hotkey_conflict: conflict,
+                autostart_synced: true,
+                rescan_triggered: false,
+                error: None,
+            };
         }
     }
 
@@ -898,17 +941,26 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) {
             .last_config_raw = Some(raw);
     }
 
-    let new_config = match load_config(Some(&ctx.config_path)) {
+    let mut new_config = match load_config(Some(&ctx.config_path)) {
         Ok(cfg) => cfg,
         Err(err) => {
             tracing::warn!(error = %err, "config reload failed; keeping previous valid config");
+            let err_msg = err.to_string();
             notify_tray(
                 &ctx.shared,
                 "Kasumi 設定リロード失敗",
-                &format!("config.toml の構文エラーのため直前の設定を維持します: {err}"),
+                &format!("config.toml の構文エラーのため直前の設定を維持します: {err_msg}"),
                 true,
             );
-            return;
+            let guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+            return ReloadOutcome {
+                ok: false,
+                hotkey_label: guard.hotkey_label.clone(),
+                hotkey_conflict: guard.hotkey_conflict,
+                autostart_synced: false,
+                rescan_triggered: false,
+                error: Some(err_msg),
+            };
         }
     };
 
@@ -931,16 +983,46 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) {
         }
         let (handle, label, conflict) =
             register_hotkey(&ctx.hotkey_listener, &new_config.hotkey, ctx.hotkey_tx.clone());
-        if conflict {
-            conflict_notify = Some(label.clone());
+        if conflict && new_config.hotkey != old_config.hotkey {
+            tracing::warn!(
+                attempted = %label,
+                rollback_to = %old_config.hotkey,
+                "new hotkey conflicted; attempting rollback to previous hotkey"
+            );
+            let (rb_handle, rb_label, rb_conflict) =
+                register_hotkey(&ctx.hotkey_listener, &old_config.hotkey, ctx.hotkey_tx.clone());
+            let mut guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if !rb_conflict {
+                guard.hotkey_handle = rb_handle;
+                guard.hotkey_label = rb_label.clone();
+                guard.hotkey_conflict = true;
+                new_config.hotkey = old_config.hotkey.clone();
+                conflict_notify = Some(format!(
+                    "{label} は他のアプリで使用中のため、元の {rb_label} に戻しました。"
+                ));
+            } else {
+                guard.hotkey_handle = None;
+                guard.hotkey_label = label.clone();
+                guard.hotkey_conflict = true;
+                conflict_notify = Some(format!(
+                    "{label} は他のアプリで使用中です。設定から別のホットキーへ変更できます。"
+                ));
+            }
+        } else {
+            if conflict {
+                conflict_notify = Some(format!(
+                    "{label} は他のアプリで使用中です。設定から別のホットキーへ変更できます。"
+                ));
+            }
+            let mut guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.hotkey_handle = handle;
+            guard.hotkey_label = label;
+            guard.hotkey_conflict = conflict;
         }
-        let mut guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-        guard.hotkey_handle = handle;
-        guard.hotkey_label = label;
-        guard.hotkey_conflict = conflict;
     }
 
     let mut next_autostart = old_autostart;
+    let mut autostart_synced = true;
     if new_config.autostart != old_autostart {
         let res = if new_config.autostart {
             std::env::current_exe()
@@ -949,8 +1031,14 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) {
         } else {
             ctx.autostart_manager.disable()
         };
-        if res.is_ok() {
-            next_autostart = new_config.autostart;
+        match res {
+            Ok(()) => {
+                next_autostart = new_config.autostart;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to sync OS autostart during config reload");
+                autostart_synced = false;
+            }
         }
     }
 
@@ -966,13 +1054,15 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) {
     ctx.ipc_server.set_max_results(new_config.max_results);
 
     if new_config.ui_idle_timeout_secs != old_config.ui_idle_timeout_secs
+        || new_config.ui_trim_after_secs != old_config.ui_trim_after_secs
         || new_config.reset_ime_on_show != old_config.reset_ime_on_show
         || new_config.monitor_policy != old_config.monitor_policy
         || new_config.theme != old_config.theme
     {
         ctx.ui_manager
-            .notify_config_updated_with_theme(
+            .notify_config_updated_full(
                 new_config.ui_idle_timeout_secs,
+                new_config.ui_trim_after_secs,
                 new_config.reset_ime_on_show,
                 new_config.monitor_policy,
                 new_config.theme,
@@ -988,7 +1078,7 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) {
         None
     };
 
-    {
+    let (final_hotkey_label, final_hotkey_conflict) = {
         let mut guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.autostart_enabled = next_autostart;
         if dirs_changed {
@@ -996,21 +1086,27 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) {
         }
         guard.config = new_config;
         guard.sync_tray();
+        (guard.hotkey_label.clone(), guard.hotkey_conflict)
+    };
+
+    if let Some(msg) = conflict_notify {
+        notify_tray(&ctx.shared, "Kasumi ホットキー競合", &msg, true);
     }
 
-    if let Some(label) = conflict_notify {
-        notify_tray(
-            &ctx.shared,
-            "Kasumi ホットキー競合",
-            &format!("{label} は他のアプリで使用中です。クリックして config.toml を変更できます。"),
-            true,
-        );
-    }
-
-    if dirs_changed || excl_changed {
+    let rescan_triggered = dirs_changed || excl_changed;
+    if rescan_triggered {
         let _ = ctx.rescan_tx.try_send(());
     }
     tracing::info!("configuration hot-reloaded");
+
+    ReloadOutcome {
+        ok: true,
+        hotkey_label: final_hotkey_label,
+        hotkey_conflict: final_hotkey_conflict,
+        autostart_synced,
+        rescan_triggered,
+        error: None,
+    }
 }
 
 async fn rescan_and_sync(
@@ -1498,5 +1594,179 @@ mod tests {
         )
         .await;
         assert!(*shutdown_rx.borrow());
+    }
+
+    struct MockHotkeyHandle {
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl HotkeyHandle for MockHotkeyHandle {
+        fn stop(&self) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct MockHotkeyListener {
+        conflict_label: String,
+        registered: Mutex<Vec<String>>,
+    }
+
+    impl HotkeyListener for MockHotkeyListener {
+        fn listen(
+            &self,
+            hotkey: HotkeySpec,
+            _callback: Box<dyn Fn() + Send + Sync + 'static>,
+        ) -> Result<Box<dyn HotkeyHandle>, PlatformError> {
+            let label = hotkey.display_label();
+            self.registered.lock().unwrap().push(label.clone());
+            if label == self.conflict_label {
+                return Err(PlatformError::HotkeyConflict(label));
+            }
+            Ok(Box::new(MockHotkeyHandle {
+                stopped: Arc::new(AtomicBool::new(false)),
+            }))
+        }
+    }
+
+    #[derive(Default)]
+    struct MockAutostartManager {
+        enabled: AtomicBool,
+    }
+
+    impl AutostartManager for MockAutostartManager {
+        fn is_enabled(&self) -> Result<bool, PlatformError> {
+            Ok(self.enabled.load(Ordering::SeqCst))
+        }
+        fn enable(&self, _exe_path: &Path) -> Result<(), PlatformError> {
+            self.enabled.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn disable(&self) -> Result<(), PlatformError> {
+            self.enabled.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_config_rolls_back_hotkey_on_conflict() {
+        let dir = std::env::temp_dir().join(format!(
+            "kasumi-daemon-rollback-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let mut cfg = Config::default();
+        cfg.hotkey = "Ctrl+Space".to_string();
+        cfg.ui_trim_after_secs = 42;
+        let toml_text = kasumi_core::render_updated_config_toml(None, &cfg).unwrap();
+        kasumi_platform::atomic_write_file(&cfg_path, toml_text.as_bytes()).unwrap();
+
+        let tray = Arc::new(MockTrayState::default());
+        let shared = make_shared(Arc::clone(&tray));
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let launcher: Arc<dyn AppLauncher> = Arc::new(MockLauncher::default());
+        let app_provider = Arc::new(AppProvider::new(
+            Vec::new(),
+            Default::default(),
+            db,
+            Arc::clone(&launcher),
+            dir.join("icons"),
+        ));
+        let web_fallback_flag = Arc::new(AtomicBool::new(true));
+        let web_provider = Arc::new(WebProvider::new(
+            Arc::clone(&launcher),
+            Arc::clone(&web_fallback_flag),
+        ));
+        let ui_manager = Arc::new(UiManager::new(default_window_helper()));
+        let ipc_server = Arc::new(IpcServer::new(
+            Arc::new(Vec::new()),
+            Arc::clone(&ui_manager),
+            10,
+        ));
+        let hotkey_listener = Arc::new(MockHotkeyListener {
+            conflict_label: "Ctrl+Space".to_string(),
+            registered: Mutex::new(Vec::new()),
+        });
+        let autostart_manager: Arc<dyn AutostartManager> =
+            Arc::new(MockAutostartManager::default());
+        let updater: Arc<dyn Updater> = Arc::new(MockUpdater {
+            fetch_res: Mutex::new(Err("unused".into())),
+            apply_res: Mutex::new(Ok(())),
+        });
+        let (hotkey_tx, _hotkey_rx) = mpsc::channel(4);
+        let (rescan_tx, _rescan_rx) = mpsc::channel(4);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+
+        let ctx = ControlContext {
+            config_path: cfg_path.clone(),
+            config_path_arg: Some(cfg_path.clone()),
+            shared: Arc::clone(&shared),
+            ui_manager,
+            ipc_server,
+            app_provider,
+            web_provider,
+            web_fallback_flag,
+            check_updates_enabled: Arc::new(AtomicBool::new(true)),
+            available_update: Arc::new(RwLock::new(None)),
+            update_in_progress: Arc::new(AtomicBool::new(false)),
+            updater,
+            scanner: default_scanner(),
+            launcher,
+            hotkey_listener: hotkey_listener.clone(),
+            autostart_manager,
+            hotkey_tx,
+            rescan_tx,
+            shutdown_tx,
+        };
+
+        let outcome = reload_config_if_changed(&ctx, false).await;
+        assert!(outcome.ok);
+        assert!(outcome.hotkey_conflict);
+        assert_eq!(outcome.hotkey_label, "Alt+Space");
+        assert!(outcome.error.is_none());
+
+        let registered = hotkey_listener.registered.lock().unwrap().clone();
+        assert_eq!(registered, vec!["Ctrl+Space".to_string(), "Alt+Space".to_string()]);
+
+        {
+            let guard = shared.lock().unwrap();
+            assert!(guard.hotkey_handle.is_some());
+            assert!(guard.hotkey_conflict);
+            assert_eq!(guard.hotkey_label, "Alt+Space");
+            assert_eq!(guard.config.hotkey, "Alt+Space");
+            assert_eq!(guard.config.ui_trim_after_secs, 42);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_autostart_in_file_uses_atomic_comment_preserving_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "kasumi-daemon-autostart-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let initial = "# custom comment\nhotkey = \"Alt+Space\"\nautostart = false\n";
+        std::fs::write(&cfg_path, initial).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.autostart = true;
+        let updated = update_autostart_in_file(&cfg_path, &cfg).expect("atomic write should succeed");
+        assert!(updated.contains("# custom comment"));
+        assert!(updated.contains("autostart = true"));
+
+        let on_disk = std::fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(on_disk, updated);
+
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(entries.len(), 1, "no temporary files should remain");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

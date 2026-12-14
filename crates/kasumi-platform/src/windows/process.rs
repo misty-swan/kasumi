@@ -3,6 +3,8 @@ use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+use std::path::Path;
+use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -15,8 +17,8 @@ use windows::Win32::Security::{
     PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    PIPE_ACCESS_DUPLEX,
+    MoveFileExW, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::LibraryLoader::{
@@ -26,9 +28,10 @@ use windows::Win32::System::Pipes::{
     CreateNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
-    PROCESS_SYNCHRONIZE,
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, SetProcessWorkingSetSize,
+    WaitForSingleObject, PROCESS_SYNCHRONIZE,
 };
 
 use crate::error::PlatformError;
@@ -51,6 +54,67 @@ pub fn harden_process_security() {
     unsafe {
         let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
+}
+
+/// Trims the current process working set to release unused physical RAM back to Windows.
+///
+/// Calls `EmptyWorkingSet(GetCurrentProcess())` first and falls back to
+/// `SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX)` on failure.
+pub fn trim_working_set() {
+    unsafe {
+        let process = GetCurrentProcess();
+        if EmptyWorkingSet(process).is_err() {
+            let _ = SetProcessWorkingSetSize(process, usize::MAX, usize::MAX);
+        }
+    }
+}
+
+/// Atomically replaces `dst` with `src` using `MoveFileExW` with write-through and up to 3 retries.
+///
+/// On failure after all retries, removes `src` as best-effort cleanup before returning the error.
+pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), PlatformError> {
+    let src_wide = match encode_wide_path(src) {
+        Ok(w) => w,
+        Err(err) => {
+            let _ = std::fs::remove_file(src);
+            return Err(err.into());
+        }
+    };
+    let dst_wide = match encode_wide_path(dst) {
+        Ok(w) => w,
+        Err(err) => {
+            let _ = std::fs::remove_file(src);
+            return Err(err.into());
+        }
+    };
+
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    let mut last_err = None;
+
+    for attempt in 0..3 {
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(src_wide.as_ptr()),
+                PCWSTR(dst_wide.as_ptr()),
+                flags,
+            )
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(src);
+    let err = last_err
+        .map(win32_error_to_io)
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "MoveFileExW failed"));
+    Err(err.into())
 }
 
 /// Waits up to `timeout_ms` milliseconds for the target process `pid` to terminate.
@@ -247,6 +311,25 @@ fn encode_wide_nul(s: &str) -> io::Result<Vec<u16>> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Win32 object name contains interior NUL character",
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+fn encode_wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    let os = path.as_os_str();
+    if os.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Win32 path must not be empty",
+        ));
+    }
+    let mut wide: Vec<u16> = os.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Win32 path contains interior NUL character",
         ));
     }
     wide.push(0);

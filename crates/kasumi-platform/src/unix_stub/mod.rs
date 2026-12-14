@@ -11,8 +11,8 @@ use raw_window_handle::RawWindowHandle;
 
 use crate::error::PlatformError;
 use crate::traits::{
-    AppLauncher, AppScanner, AutostartManager, HotkeyHandle, HotkeyListener, HotkeySpec,
-    IconExtractor, TrayAction, TrayHandle, TrayIcon, Updater, WindowHelper,
+    AppLauncher, AppScanner, AutostartManager, DialogHelper, HotkeyHandle, HotkeyListener,
+    HotkeySpec, IconExtractor, TrayAction, TrayHandle, TrayIcon, Updater, WindowHelper,
 };
 
 /// Safe stub application scanner for Linux / Unix development environments.
@@ -273,5 +273,22 @@ impl Updater for UnixStubUpdater {
         Err(PlatformError::Unsupported(
             "UnixStubUpdater::download_and_spawn_update is a development stub".to_string(),
         ))
+    }
+}
+
+/// Safe stub dialog helper for Linux / Unix development environments.
+#[derive(Debug, Default)]
+pub struct UnixStubDialogHelper;
+
+impl UnixStubDialogHelper {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl DialogHelper for UnixStubDialogHelper {
+    fn pick_folder(&self, title: &str) -> Result<Option<PathBuf>, PlatformError> {
+        tracing::debug!(title, "UnixStubDialogHelper::pick_folder returning None");
+        Ok(None)
     }
 }

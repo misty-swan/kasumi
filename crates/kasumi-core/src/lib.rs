@@ -13,8 +13,9 @@ pub use calc::{evaluate_expression, CalcResult};
 pub use config::{
     config_dir, config_path, data_dir, db_path, expand_env_vars, icons_dir, load_config,
     load_config_lenient, matches_exclusion_rule, render_default_config_template,
-    save_default_config_if_missing, save_default_config_if_missing_with_autostart, updates_dir,
-    wildcard_match, Config, DEFAULT_WEB_SEARCH_URL,
+    render_updated_config_toml, save_config_preserving_comments, save_default_config_if_missing,
+    save_default_config_if_missing_with_autostart, updates_dir, wildcard_match, Config,
+    DEFAULT_WEB_SEARCH_URL,
 };
 pub use db::Database;
 pub use error::CoreError;
@@ -25,8 +26,9 @@ pub use frecency::{
     MAX_FRECENCY_QUERY_BONUS,
 };
 pub use ipc::{
-    daemon_mutex_name, decode_frame, encode_frame, ipc_endpoint, read_frame, user_instance_token,
-    user_instance_token_from, write_frame, DaemonToUi, UiToDaemon, MAX_FRAME_SIZE,
+    daemon_mutex_name, decode_frame, encode_frame, ipc_endpoint, read_frame, settings_mutex_name,
+    user_instance_token, user_instance_token_from, write_frame, DaemonToUi, UiToDaemon,
+    MAX_FRAME_SIZE,
 };
 pub use model::{
     Action, AppEntry, AppSource, ExecuteOutcome, IconRef, MonitorPolicy, Provider,

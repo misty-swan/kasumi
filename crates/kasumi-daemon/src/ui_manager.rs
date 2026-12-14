@@ -37,6 +37,7 @@ struct UiState {
     last_hotkey_at: Option<Instant>,
     last_cold_hotkey_at: Option<Instant>,
     ui_idle_timeout_secs: u64,
+    ui_trim_after_secs: u64,
     reset_ime_on_show: bool,
     monitor_policy: MonitorPolicy,
     theme: kasumi_core::ThemePreference,
@@ -56,6 +57,7 @@ impl UiState {
             last_hotkey_at: None,
             last_cold_hotkey_at: None,
             ui_idle_timeout_secs: config.ui_idle_timeout_secs,
+            ui_trim_after_secs: config.ui_trim_after_secs,
             reset_ime_on_show: config.reset_ime_on_show,
             monitor_policy: config.monitor_policy,
             theme: config.theme,
@@ -294,7 +296,10 @@ impl UiManager {
         let cfg_msg = DaemonToUi::ConfigUpdated {
             ui_idle_timeout_secs: state.ui_idle_timeout_secs,
             reset_ime_on_show: state.reset_ime_on_show,
-            monitor_policy: state.monitor_policy, theme: state.theme };
+            monitor_policy: state.monitor_policy,
+            theme: state.theme,
+            ui_trim_after_secs: state.ui_trim_after_secs,
+        };
         if let Err(err) = tx.send(cfg_msg).await {
             tracing::debug!(conn_id, error = %err, "failed to send initial ConfigUpdated to UI");
         }
@@ -398,9 +403,30 @@ impl UiManager {
         monitor_policy: MonitorPolicy,
         theme: kasumi_core::ThemePreference,
     ) {
+        let ui_trim_after_secs = self.state.lock().await.ui_trim_after_secs;
+        self.notify_config_updated_full(
+            ui_idle_timeout_secs,
+            ui_trim_after_secs,
+            reset_ime_on_show,
+            monitor_policy,
+            theme,
+        )
+        .await;
+    }
+
+    /// 内部保持している全 UI 設定を更新し、接続中の UI プロセスへ `DaemonToUi::ConfigUpdated` を通知する。
+    pub async fn notify_config_updated_full(
+        &self,
+        ui_idle_timeout_secs: u64,
+        ui_trim_after_secs: u64,
+        reset_ime_on_show: bool,
+        monitor_policy: MonitorPolicy,
+        theme: kasumi_core::ThemePreference,
+    ) {
         let tx = {
             let mut state = self.state.lock().await;
             state.ui_idle_timeout_secs = ui_idle_timeout_secs;
+            state.ui_trim_after_secs = ui_trim_after_secs;
             state.reset_ime_on_show = reset_ime_on_show;
             state.monitor_policy = monitor_policy;
             state.theme = theme;
@@ -413,6 +439,7 @@ impl UiManager {
                     reset_ime_on_show,
                     monitor_policy,
                     theme,
+                    ui_trim_after_secs,
                 })
                 .await
             {
@@ -520,6 +547,27 @@ impl UiManager {
     }
 }
 
+/// 設定 GUI プロセス（`--settings`）を非同期で起動する。
+pub fn spawn_settings_process(config_path: Option<&Path>) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("実行ファイルのパス取得に失敗しました: {err}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--settings");
+    if let Some(path) = config_path {
+        cmd.arg("--config").arg(path);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map_err(|err| format!("設定ウィンドウの起動に失敗しました: {err}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +657,48 @@ mod tests {
         mgr.handle_hotkey().await;
         assert_eq!(rx.try_recv().ok(), Some(DaemonToUi::Hide));
         assert!(!mgr.state.lock().await.visible);
+    }
+
+    #[tokio::test]
+    async fn config_updated_includes_ui_trim_after_secs() {
+        let helper = Arc::new(TestWindowHelper::new(true));
+        let mut cfg = Config::default();
+        cfg.ui_trim_after_secs = 90;
+        let mgr = UiManager::with_config(helper, None, &cfg);
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let _cid = mgr.attach_client(tx).await;
+        match rx.try_recv() {
+            Ok(DaemonToUi::ConfigUpdated {
+                ui_trim_after_secs, ..
+            }) => assert_eq!(ui_trim_after_secs, 90),
+            other => panic!("unexpected initial ConfigUpdated: {other:?}"),
+        }
+
+        mgr.notify_config_updated_full(
+            1200,
+            45,
+            false,
+            MonitorPolicy::Primary,
+            kasumi_core::ThemePreference::Dark,
+        )
+        .await;
+        match rx.try_recv() {
+            Ok(DaemonToUi::ConfigUpdated {
+                ui_idle_timeout_secs,
+                ui_trim_after_secs,
+                reset_ime_on_show,
+                monitor_policy,
+                theme,
+            }) => {
+                assert_eq!(ui_idle_timeout_secs, 1200);
+                assert_eq!(ui_trim_after_secs, 45);
+                assert!(!reset_ime_on_show);
+                assert_eq!(monitor_policy, MonitorPolicy::Primary);
+                assert_eq!(theme, kasumi_core::ThemePreference::Dark);
+            }
+            other => panic!("unexpected updated ConfigUpdated: {other:?}"),
+        }
     }
 }
 

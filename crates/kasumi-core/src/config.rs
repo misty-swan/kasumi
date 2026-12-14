@@ -4,12 +4,17 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
 use crate::error::CoreError;
 use crate::model::{MonitorPolicy, ThemePreference};
 
 /// Default global hotkey used when unset or blank.
 pub const DEFAULT_HOTKEY: &str = "Alt+Space";
+/// Default delay in seconds after hiding before trimming UI memory (`0` disables trimming).
+pub const DEFAULT_UI_TRIM_AFTER_SECS: u64 = 60;
+/// Default hidden UI idle timeout in seconds (`1800` = 30 minutes, `0` keeps UI resident).
+pub const DEFAULT_UI_IDLE_TIMEOUT_SECS: u64 = 1800;
 /// Default number of search results displayed.
 pub const DEFAULT_MAX_RESULTS: usize = 10;
 /// Upper bound for `max_results` to keep UI layout and rendering bounded.
@@ -21,6 +26,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ui_trim_after_secs() -> u64 {
+    DEFAULT_UI_TRIM_AFTER_SECS
+}
+
 fn default_web_search_url() -> String {
     DEFAULT_WEB_SEARCH_URL.to_string()
 }
@@ -30,6 +39,8 @@ fn default_web_search_url() -> String {
 #[serde(default)]
 pub struct Config {
     pub hotkey: String,
+    #[serde(default = "default_ui_trim_after_secs")]
+    pub ui_trim_after_secs: u64,
     pub ui_idle_timeout_secs: u64,
     pub extra_scan_dirs: Vec<PathBuf>,
     pub excluded_apps: Vec<String>,
@@ -52,7 +63,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             hotkey: DEFAULT_HOTKEY.to_string(),
-            ui_idle_timeout_secs: 300,
+            ui_trim_after_secs: DEFAULT_UI_TRIM_AFTER_SECS,
+            ui_idle_timeout_secs: DEFAULT_UI_IDLE_TIMEOUT_SECS,
             extra_scan_dirs: Vec::new(),
             excluded_apps: Vec::new(),
             pinned_apps: Vec::new(),
@@ -310,8 +322,10 @@ pub fn render_default_config_template(initial_autostart: bool) -> String {
 
 # グローバルホットキー (例: "Alt+Space", "Ctrl+Space", "Muhenkan")
 hotkey = "Alt+Space"
-# 非表示状態での UI アイドルタイムアウト秒数 (0 で常駐)
-ui_idle_timeout_secs = 300
+# 非表示後に UI プロセスのメモリをトリミングするまでの秒数 (0 でトリミング無効)
+ui_trim_after_secs = 60
+# 非表示状態での UI アイドルタイムアウト秒数 (既定 1800 = 30分、0 で常時常駐)
+ui_idle_timeout_secs = 1800
 # 検索結果の最大表示件数 (1〜100)
 max_results = 10
 # Windows ログオン時に自動起動するかどうか
@@ -344,6 +358,201 @@ pinned_apps = []
 [web_engines]
 "#
     )
+}
+
+fn theme_to_str(theme: ThemePreference) -> &'static str {
+    match theme {
+        ThemePreference::Dark => "dark",
+        ThemePreference::Light => "light",
+        ThemePreference::System => "system",
+    }
+}
+
+fn monitor_policy_to_str(policy: MonitorPolicy) -> &'static str {
+    match policy {
+        MonitorPolicy::Cursor => "cursor",
+        MonitorPolicy::ActiveWindow => "active_window",
+        MonitorPolicy::Primary => "primary",
+    }
+}
+
+fn set_value_preserving_decor(doc: &mut DocumentMut, key: &str, mut new_val: Value) {
+    if let Some(Item::Value(existing)) = doc.get_mut(key) {
+        *new_val.decor_mut() = existing.decor().clone();
+        *existing = new_val;
+    } else {
+        doc[key] = Item::Value(new_val);
+    }
+}
+
+fn string_array_value<I, S>(items: I) -> Value
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut arr = Array::new();
+    for item in items {
+        arr.push(item.as_ref());
+    }
+    Value::Array(arr)
+}
+
+fn update_string_map_table(
+    doc: &mut DocumentMut,
+    table_name: &str,
+    entries: &BTreeMap<String, String>,
+) {
+    if !matches!(doc.get(table_name), Some(Item::Table(_))) {
+        let mut table = Table::new();
+        table.set_implicit(false);
+        doc[table_name] = Item::Table(table);
+    }
+
+    if let Some(Item::Table(table)) = doc.get_mut(table_name) {
+        table.set_implicit(false);
+        let stale_keys: Vec<String> = table
+            .iter()
+            .map(|(k, _)| k.to_string())
+            .filter(|k| !entries.contains_key(k))
+            .collect();
+        for key in stale_keys {
+            table.remove(&key);
+        }
+
+        for (key, value) in entries {
+            let mut new_val = Value::from(value.as_str());
+            if let Some(Item::Value(existing)) = table.get_mut(key) {
+                *new_val.decor_mut() = existing.decor().clone();
+                *existing = new_val;
+            } else {
+                table.insert(key, Item::Value(new_val));
+            }
+        }
+    }
+}
+
+/// Renders an updated `config.toml` string with all fields from `config` applied while
+/// preserving existing comments, blank lines, and formatting where possible.
+pub fn render_updated_config_toml(
+    existing_toml: Option<&str>,
+    config: &Config,
+) -> Result<String, CoreError> {
+    let mut doc = match existing_toml.and_then(|raw| raw.parse::<DocumentMut>().ok()) {
+        Some(parsed) => parsed,
+        None => render_default_config_template(config.autostart)
+            .parse::<DocumentMut>()
+            .map_err(|err| CoreError::Other(format!("default config template parse error: {err}")))?,
+    };
+
+    set_value_preserving_decor(&mut doc, "hotkey", Value::from(config.hotkey.as_str()));
+    set_value_preserving_decor(
+        &mut doc,
+        "ui_trim_after_secs",
+        Value::from(i64::try_from(config.ui_trim_after_secs).unwrap_or(i64::MAX)),
+    );
+    set_value_preserving_decor(
+        &mut doc,
+        "ui_idle_timeout_secs",
+        Value::from(i64::try_from(config.ui_idle_timeout_secs).unwrap_or(i64::MAX)),
+    );
+    set_value_preserving_decor(
+        &mut doc,
+        "max_results",
+        Value::from(i64::try_from(config.max_results).unwrap_or(i64::MAX)),
+    );
+    set_value_preserving_decor(&mut doc, "autostart", Value::from(config.autostart));
+    set_value_preserving_decor(&mut doc, "check_updates", Value::from(config.check_updates));
+    set_value_preserving_decor(
+        &mut doc,
+        "reset_ime_on_show",
+        Value::from(config.reset_ime_on_show),
+    );
+    set_value_preserving_decor(&mut doc, "web_fallback", Value::from(config.web_fallback));
+    set_value_preserving_decor(
+        &mut doc,
+        "default_web_url",
+        Value::from(config.default_web_url.as_str()),
+    );
+    set_value_preserving_decor(&mut doc, "theme", Value::from(theme_to_str(config.theme)));
+    set_value_preserving_decor(
+        &mut doc,
+        "monitor_policy",
+        Value::from(monitor_policy_to_str(config.monitor_policy)),
+    );
+
+    let extra_dirs: Vec<String> = config
+        .extra_scan_dirs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    set_value_preserving_decor(
+        &mut doc,
+        "extra_scan_dirs",
+        string_array_value(extra_dirs),
+    );
+    set_value_preserving_decor(
+        &mut doc,
+        "excluded_apps",
+        string_array_value(&config.excluded_apps),
+    );
+    set_value_preserving_decor(
+        &mut doc,
+        "pinned_apps",
+        string_array_value(&config.pinned_apps),
+    );
+
+    update_string_map_table(&mut doc, "aliases", &config.aliases);
+    update_string_map_table(&mut doc, "web_engines", &config.web_engines);
+
+    Ok(doc.to_string())
+}
+
+/// Saves `config` to `path` while preserving existing comments and formatting.
+///
+/// If an existing file at `path` contains invalid TOML syntax, its raw contents are backed up
+/// to `<path>.bak` before regenerating from the default template. Writes atomically via a
+/// sibling temporary file with `sync_all` followed by rename.
+pub fn save_config_preserving_comments(path: &Path, config: &Config) -> Result<(), CoreError> {
+    let existing_raw = match fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+
+    if let Some(ref raw) = existing_raw {
+        if raw.parse::<DocumentMut>().is_err() {
+            let mut bak_os = path.as_os_str().to_os_string();
+            bak_os.push(".bak");
+            let bak_path = PathBuf::from(bak_os);
+            fs::write(&bak_path, raw.as_bytes())?;
+        }
+    }
+
+    let rendered = render_updated_config_toml(existing_raw.as_deref(), config)?;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    {
+        use std::io::Write;
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(rendered.as_bytes())?;
+        file.sync_all()?;
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::Io(err));
+    }
+
+    Ok(())
 }
 
 /// Writes a commented default `config.toml` if missing; returns `Ok(true)` if created.
@@ -471,7 +680,8 @@ mod tests {
     fn default_values_match_spec() {
         let cfg = Config::default();
         assert_eq!(cfg.hotkey, "Alt+Space");
-        assert_eq!(cfg.ui_idle_timeout_secs, 300);
+        assert_eq!(cfg.ui_trim_after_secs, 60);
+        assert_eq!(cfg.ui_idle_timeout_secs, 1800);
         assert!(cfg.extra_scan_dirs.is_empty());
         assert!(cfg.excluded_apps.is_empty());
         assert_eq!(cfg.max_results, 10);
@@ -482,6 +692,8 @@ mod tests {
         assert!(cfg.web_engines.is_empty());
 
         let rendered = render_default_config_template(false);
+        assert!(rendered.contains("ui_trim_after_secs = 60"));
+        assert!(rendered.contains("ui_idle_timeout_secs = 1800"));
         assert!(rendered.contains("check_updates = true"));
         assert!(rendered.contains("[web_engines]"));
     }
@@ -524,7 +736,8 @@ mod tests {
     fn partial_toml_uses_defaults() {
         let cfg: Config = toml::from_str(r#"hotkey = "Ctrl+Space""#).unwrap();
         assert_eq!(cfg.hotkey, "Ctrl+Space");
-        assert_eq!(cfg.ui_idle_timeout_secs, 300);
+        assert_eq!(cfg.ui_trim_after_secs, 60);
+        assert_eq!(cfg.ui_idle_timeout_secs, 1800);
         assert_eq!(cfg.max_results, 10);
         assert!(!cfg.autostart);
         assert!(cfg.check_updates);
@@ -534,8 +747,12 @@ mod tests {
         assert!(cfg.pinned_apps.is_empty());
         assert!(cfg.aliases.is_empty());
 
-        let disabled: Config = toml::from_str("check_updates = false").unwrap();
+        let disabled: Config =
+            toml::from_str("check_updates = false\nui_trim_after_secs = 0\nui_idle_timeout_secs = 0")
+                .unwrap();
         assert!(!disabled.check_updates);
+        assert_eq!(disabled.ui_trim_after_secs, 0);
+        assert_eq!(disabled.ui_idle_timeout_secs, 0);
     }
 
     #[test]
@@ -614,6 +831,138 @@ mod tests {
         let (fallback, warn2) = load_config_lenient(Some(&p));
         assert_eq!(fallback, Config::default());
         assert!(warn2.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_updated_config_toml_preserves_comments_and_updates_all_fields() {
+        let existing = r#"# ユーザー独自ヘッダコメント
+hotkey = "Alt+Space" # インラインコメント
+
+# 待機設定
+ui_idle_timeout_secs = 300
+theme = "dark"
+
+# エイリアス定義
+[aliases]
+old_alias = "Old App"
+wt = "Old Terminal" # 既存エイリアスコメント
+
+[web_engines]
+stale = "https://stale.example/{query}"
+"#;
+
+        let updated_cfg = Config {
+            hotkey: "Ctrl+Space".to_string(),
+            ui_trim_after_secs: 45,
+            ui_idle_timeout_secs: 0,
+            extra_scan_dirs: vec![PathBuf::from(r"C:\Tools"), PathBuf::from("/opt/bin")],
+            excluded_apps: vec!["uninstall".to_string(), "unins*.exe".to_string()],
+            pinned_apps: vec!["Windows Terminal".to_string()],
+            aliases: BTreeMap::from([
+                ("wt".to_string(), "Windows Terminal".to_string()),
+                ("ed".to_string(), "Visual Studio Code".to_string()),
+            ]),
+            web_engines: BTreeMap::from([(
+                "cr".to_string(),
+                "https://crates.io/search?q={query}".to_string(),
+            )]),
+            default_web_url: "https://duckduckgo.com/?q={query}".to_string(),
+            theme: ThemePreference::Light,
+            max_results: 20,
+            autostart: true,
+            check_updates: false,
+            reset_ime_on_show: false,
+            web_fallback: false,
+            monitor_policy: MonitorPolicy::Primary,
+        };
+
+        let rendered = render_updated_config_toml(Some(existing), &updated_cfg).unwrap();
+
+        // 既存コメント・空行が保持されていること
+        assert!(rendered.contains("# ユーザー独自ヘッダコメント"));
+        assert!(rendered.contains("# インラインコメント"));
+        assert!(rendered.contains("# 待機設定"));
+        assert!(rendered.contains("# エイリアス定義"));
+        assert!(rendered.contains("# 既存エイリアスコメント"));
+        // 削除された古いキーが掃除されていること
+        assert!(!rendered.contains("old_alias"));
+        assert!(!rendered.contains("stale"));
+
+        // 再パースして全フィールドが完全一致すること
+        let reparsed: Config = toml::from_str(&rendered).unwrap();
+        assert_eq!(reparsed, updated_cfg);
+
+        // aliases / web_engines を空にした場合に既存キーが掃除されること
+        let mut cleared_cfg = updated_cfg.clone();
+        cleared_cfg.aliases.clear();
+        cleared_cfg.web_engines.clear();
+        let cleared_toml = render_updated_config_toml(Some(&rendered), &cleared_cfg).unwrap();
+        let reparsed_cleared: Config = toml::from_str(&cleared_toml).unwrap();
+        assert_eq!(reparsed_cleared, cleared_cfg);
+        assert!(reparsed_cleared.aliases.is_empty());
+        assert!(reparsed_cleared.web_engines.is_empty());
+    }
+
+    #[test]
+    fn render_updated_config_toml_regenerates_on_none_or_syntax_error() {
+        let cfg = Config {
+            hotkey: "Muhenkan".to_string(),
+            ui_trim_after_secs: 0,
+            ui_idle_timeout_secs: 900,
+            autostart: true,
+            theme: ThemePreference::System,
+            monitor_policy: MonitorPolicy::ActiveWindow,
+            ..Config::default()
+        };
+
+        for input in [None, Some("hotkey = [broken toml")] {
+            let rendered = render_updated_config_toml(input, &cfg).unwrap();
+            assert!(rendered.contains("# Kasumi 設定ファイル (config.toml)"));
+            assert!(rendered.contains("ui_trim_after_secs = 0"));
+            assert!(rendered.contains("ui_idle_timeout_secs = 900"));
+            let reparsed: Config = toml::from_str(&rendered).unwrap();
+            assert_eq!(reparsed, cfg);
+        }
+    }
+
+    #[test]
+    fn save_config_preserving_comments_handles_backup_and_preservation() {
+        let dir = std::env::temp_dir().join(format!(
+            "kasumi-save-preserve-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("config.toml");
+        let bak_path = dir.join("nested").join("config.toml.bak");
+
+        // 1. 新規作成 (親ディレクトリも自動作成)
+        let mut cfg = Config::default();
+        cfg.hotkey = "Ctrl+Alt+K".to_string();
+        cfg.ui_trim_after_secs = 30;
+        save_config_preserving_comments(&path, &cfg).unwrap();
+        assert!(path.exists());
+        assert!(!bak_path.exists());
+        assert_eq!(load_config(Some(&path)).unwrap(), cfg);
+
+        // 2. 既存コメントを保持したまま更新
+        let with_comment = format!("# マイカスタムコメント\n{}", fs::read_to_string(&path).unwrap());
+        fs::write(&path, with_comment).unwrap();
+        cfg.max_results = 25;
+        save_config_preserving_comments(&path, &cfg).unwrap();
+        let after_update = fs::read_to_string(&path).unwrap();
+        assert!(after_update.contains("# マイカスタムコメント"));
+        assert!(!bak_path.exists());
+        assert_eq!(load_config(Some(&path)).unwrap(), cfg);
+
+        // 3. 構文破損時は .bak へ退避してテンプレートから再生成
+        let broken = "hotkey = [unclosed";
+        fs::write(&path, broken).unwrap();
+        cfg.ui_idle_timeout_secs = 3600;
+        save_config_preserving_comments(&path, &cfg).unwrap();
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), broken);
+        assert_eq!(load_config(Some(&path)).unwrap(), cfg);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

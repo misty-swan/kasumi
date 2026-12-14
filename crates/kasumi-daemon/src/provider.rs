@@ -664,6 +664,7 @@ impl Provider for WebProvider {
 /// `SystemProvider` からデーモン本体へ送られる制御コマンド。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemCommand {
+    OpenSettings,
     OpenConfig,
     ReloadConfig,
     RebuildIndex,
@@ -719,11 +720,31 @@ const SYSTEM_COMMANDS: &[SystemCommandDef] = &[
         ],
     },
     SystemCommandDef {
+        id: "system:open_settings",
+        title: "Kasumi: 設定を開く (GUI)",
+        subtitle: "設定ウィンドウを開いてホットキーや外観を変更します",
+        action_label: "設定を開く",
+        prefix_keywords: &[
+            "settings",
+            "preferences",
+            "config",
+            "設定",
+            "設定を開く",
+            "せってい",
+        ],
+        plain_keywords: &[
+            "kasumi 設定",
+            "設定を開く",
+            "kasumi settings",
+            "preferences",
+        ],
+    },
+    SystemCommandDef {
         id: "system:open_config",
         title: "Kasumi: 設定ファイルを開く (config.toml)",
         subtitle: "config.toml をテキストエディタで編集します",
         action_label: "設定ファイルを開く",
-        prefix_keywords: &["open config", "config", "settings", "設定ファイルを開く", "せってい"],
+        prefix_keywords: &["open config", "config", "config.toml", "設定ファイルを開く", "せってい"],
         plain_keywords: &["設定ファイル", "kasumi 設定", "config.toml"],
     },
     SystemCommandDef {
@@ -1031,6 +1052,7 @@ impl Provider for SystemProvider {
 
         match item_id {
             "system:check_update" => send_cmd(SystemCommand::CheckUpdate),
+            "system:open_settings" => send_cmd(SystemCommand::OpenSettings),
             "system:open_config" => send_cmd(SystemCommand::OpenConfig),
             "system:reload_config" => send_cmd(SystemCommand::ReloadConfig),
             "system:rebuild_index" => send_cmd(SystemCommand::RebuildIndex),
@@ -1265,6 +1287,37 @@ mod tests {
             launcher.opened_urls.lock().unwrap().as_slice(),
             &["https://github.com/misty-swan/kasumi/releases/tag/v0.3.0".to_string()]
         );
+    }
+
+    #[test]
+    fn system_provider_open_settings_and_open_config_coexist() {
+        let launcher = Arc::new(MockLauncher::default());
+        let (sys_tx, mut sys_rx) = mpsc::channel(8);
+        let sys = SystemProvider::new(sys_tx, launcher);
+
+        for q in ["> settings", "> 設定", "> preferences"] {
+            let items = sys.search(q, &SearchContext::default());
+            assert!(
+                items.iter().any(|i| i.id == "system:open_settings"),
+                "expected system:open_settings for query {q}"
+            );
+        }
+
+        let cfg_items = sys.search("> config", &SearchContext::default());
+        assert!(cfg_items.iter().any(|i| i.id == "system:open_settings"));
+        assert!(cfg_items.iter().any(|i| i.id == "system:open_config"));
+
+        assert_eq!(
+            sys.execute("system:open_settings", "run").unwrap(),
+            ExecuteOutcome::CloseWindow
+        );
+        assert_eq!(sys_rx.try_recv().ok(), Some(SystemCommand::OpenSettings));
+
+        assert_eq!(
+            sys.execute("system:open_config", "run").unwrap(),
+            ExecuteOutcome::CloseWindow
+        );
+        assert_eq!(sys_rx.try_recv().ok(), Some(SystemCommand::OpenConfig));
     }
 }
 

@@ -280,6 +280,8 @@ pub trait AutostartManager: Send + Sync {
 pub enum TrayAction {
     /// Open or toggle the launcher window.
     OpenLauncher,
+    /// Open the settings window.
+    OpenSettings,
     /// Trigger an immediate application index rebuild.
     RebuildIndex,
     /// Open the configuration file (`config.toml`) in the default editor.
@@ -333,6 +335,11 @@ pub trait Updater: Send + Sync {
         release: &kasumi_core::ReleaseInfo,
         current_exe: &Path,
     ) -> Result<(), PlatformError>;
+}
+
+/// Displays OS-native file and folder picker dialogs.
+pub trait DialogHelper: Send + Sync {
+    fn pick_folder(&self, title: &str) -> Result<Option<PathBuf>, PlatformError>;
 }
 
 /// Returns the sibling `<filename>.old` path used for portable self-update replacement.
