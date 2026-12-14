@@ -92,12 +92,12 @@ pub struct KasumiApp {
     visible: bool,
     show_generation: u64,
     shown_at: Option<Instant>,
-    #[allow(dead_code)]
     hidden_since: Option<Instant>,
     tool_window_configured: bool,
     ui_trim_after_secs: u64,
     ui_idle_timeout_secs: u64,
     idle_generation: u64,
+    idle_task_handles: Vec<iced::task::Handle>,
     working_set_trimmed: bool,
     reset_ime_on_show: bool,
     monitor_policy: MonitorPolicy,
@@ -185,6 +185,7 @@ impl KasumiApp {
             ui_trim_after_secs: config.ui_trim_after_secs,
             ui_idle_timeout_secs: config.ui_idle_timeout_secs,
             idle_generation: 0,
+            idle_task_handles: Vec::new(),
             working_set_trimmed: false,
             reset_ime_on_show: config.reset_ime_on_show,
             monitor_policy: config.monitor_policy,
@@ -351,11 +352,13 @@ impl KasumiApp {
                     }
                 };
                 self.window_helper.sync_window_theme(self.is_light_theme);
+                let idle_config_changed = self.ui_idle_timeout_secs != ui_idle_timeout_secs
+                    || self.ui_trim_after_secs != ui_trim_after_secs;
                 self.ui_idle_timeout_secs = ui_idle_timeout_secs;
                 self.ui_trim_after_secs = ui_trim_after_secs;
                 self.reset_ime_on_show = reset_ime_on_show;
                 self.monitor_policy = monitor_policy;
-                if !self.visible {
+                if !self.visible && idle_config_changed {
                     self.schedule_idle_tasks()
                 } else {
                     Task::none()

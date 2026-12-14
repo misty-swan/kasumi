@@ -11,6 +11,26 @@ use super::{
     KasumiApp, Message, FOCUS_IME_RESET_WINDOW, HOT_ICON_RETENTION, UNFOCUS_GRACE_PERIOD,
 };
 
+pub(crate) fn compute_idle_schedule(
+    ui_trim_after_secs: u64,
+    ui_idle_timeout_secs: u64,
+    working_set_trimmed: bool,
+    elapsed: Duration,
+) -> (Option<Duration>, Option<Duration>) {
+    let skip_trim = ui_idle_timeout_secs > 0 && ui_trim_after_secs >= ui_idle_timeout_secs;
+    let trim_delay = if ui_trim_after_secs > 0 && !working_set_trimmed && !skip_trim {
+        Some(Duration::from_secs(ui_trim_after_secs).saturating_sub(elapsed))
+    } else {
+        None
+    };
+    let shutdown_delay = if ui_idle_timeout_secs > 0 {
+        Some(Duration::from_secs(ui_idle_timeout_secs).saturating_sub(elapsed))
+    } else {
+        None
+    };
+    (trim_delay, shutdown_delay)
+}
+
 impl KasumiApp {
     pub(super) fn handle_window_event(
         &mut self,
@@ -115,7 +135,14 @@ impl KasumiApp {
         )
     }
 
+    pub(super) fn abort_idle_tasks(&mut self) {
+        for handle in self.idle_task_handles.drain(..) {
+            handle.abort();
+        }
+    }
+
     pub(super) fn schedule_idle_tasks(&mut self) -> Task<Message> {
+        self.abort_idle_tasks();
         self.idle_generation = self.idle_generation.wrapping_add(1);
         let gen = self.idle_generation;
 
@@ -123,36 +150,53 @@ impl KasumiApp {
             return Task::none();
         }
 
+        let elapsed = self
+            .hidden_since
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO);
+        let (trim_delay, shutdown_delay) = compute_idle_schedule(
+            self.ui_trim_after_secs,
+            self.ui_idle_timeout_secs,
+            self.working_set_trimmed,
+            elapsed,
+        );
+
         let mut tasks = Vec::new();
-        let skip_trim = self.ui_idle_timeout_secs > 0
-            && self.ui_trim_after_secs >= self.ui_idle_timeout_secs;
-        if self.ui_trim_after_secs > 0 && !self.working_set_trimmed && !skip_trim {
-            let trim_secs = self.ui_trim_after_secs;
-            tasks.push(Task::perform(
+        if let Some(delay) = trim_delay {
+            let (task, handle) = Task::perform(
                 async move {
-                    tokio::time::sleep(Duration::from_secs(trim_secs)).await;
+                    tokio::time::sleep(delay).await;
                     gen
                 },
                 Message::IdleTrim,
-            ));
+            )
+            .abortable();
+            self.idle_task_handles.push(handle);
+            tasks.push(task);
         }
 
-        if self.ui_idle_timeout_secs > 0 {
-            let timeout_secs = self.ui_idle_timeout_secs;
-            tasks.push(Task::perform(
+        if let Some(delay) = shutdown_delay {
+            let (task, handle) = Task::perform(
                 async move {
-                    tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+                    tokio::time::sleep(delay).await;
                     gen
                 },
                 Message::IdleShutdown,
-            ));
+            )
+            .abortable();
+            self.idle_task_handles.push(handle);
+            tasks.push(task);
         }
 
         Task::batch(tasks)
     }
 
     pub(super) fn handle_idle_trim(&mut self, gen: u64) -> Task<Message> {
-        if gen == self.idle_generation && !self.visible && !self.working_set_trimmed {
+        if gen == self.idle_generation
+            && !self.visible
+            && !self.working_set_trimmed
+            && self.ui_trim_after_secs > 0
+        {
             self.icon_cache.clear();
             kasumi_platform::trim_working_set();
             self.working_set_trimmed = true;
@@ -176,6 +220,7 @@ impl KasumiApp {
     }
 
     pub(super) fn show_window(&mut self) -> Task<Message> {
+        self.abort_idle_tasks();
         self.current_modifiers = Default::default();
         self.last_ime_commit_at = None;
         self.visible = true;

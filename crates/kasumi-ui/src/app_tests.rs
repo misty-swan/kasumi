@@ -480,3 +480,132 @@ fn idle_shutdown_does_not_exit_when_timeout_is_zero_and_config_updates_trim() {
     })));
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn compute_idle_schedule_boundary_cases() {
+    use std::time::Duration;
+    use super::app_window::compute_idle_schedule;
+
+    // 通常ケース: 経過時間差し引き
+    assert_eq!(
+        compute_idle_schedule(30, 300, false, Duration::from_secs(10)),
+        (Some(Duration::from_secs(20)), Some(Duration::from_secs(290)))
+    );
+
+    // 超過時は 0s に saturate
+    assert_eq!(
+        compute_idle_schedule(30, 300, false, Duration::from_secs(500)),
+        (Some(Duration::ZERO), Some(Duration::ZERO))
+    );
+
+    // skip_trim: ui_idle_timeout_secs > 0 かつ ui_trim_after_secs >= ui_idle_timeout_secs
+    assert_eq!(
+        compute_idle_schedule(300, 300, false, Duration::ZERO),
+        (None, Some(Duration::from_secs(300)))
+    );
+    assert_eq!(
+        compute_idle_schedule(600, 300, false, Duration::from_secs(50)),
+        (None, Some(Duration::from_secs(250)))
+    );
+
+    // ui_trim_after_secs == 0 の場合は trim 無効
+    assert_eq!(
+        compute_idle_schedule(0, 300, false, Duration::ZERO),
+        (None, Some(Duration::from_secs(300)))
+    );
+    assert_eq!(
+        compute_idle_schedule(0, 0, false, Duration::ZERO),
+        (None, None)
+    );
+
+    // working_set_trimmed == true の場合は trim 再スケジュールしない
+    assert_eq!(
+        compute_idle_schedule(30, 300, true, Duration::from_secs(40)),
+        (None, Some(Duration::from_secs(260)))
+    );
+    // ui_idle_timeout_secs == 0 で trim のみ有効なケース
+    assert_eq!(
+        compute_idle_schedule(30, 0, false, Duration::from_secs(5)),
+        (Some(Duration::from_secs(25)), None)
+    );
+}
+
+#[test]
+fn config_updated_only_reschedules_idle_when_hidden_and_idle_secs_changed() {
+    // start_hidden = false の初回状態で idle_generation == 0
+    let (mut app, _) = KasumiApp::new(sample_config(false));
+    assert!(app.visible);
+    assert_eq!(app.idle_generation, 0);
+    assert!(app.idle_task_handles.is_empty());
+
+    // visible == true 中は idle 設定が変わっても idle_generation は変化しない
+    let _ = app.update(Message::Ipc(IpcEvent::Message(DaemonToUi::ConfigUpdated {
+        ui_idle_timeout_secs: 600,
+        reset_ime_on_show: false,
+        monitor_policy: MonitorPolicy::Primary,
+        theme: kasumi_core::ThemePreference::Light,
+        ui_trim_after_secs: 45,
+    })));
+    assert_eq!(app.idle_generation, 0);
+    assert!(app.idle_task_handles.is_empty());
+    assert_eq!(app.ui_idle_timeout_secs, 600);
+    assert_eq!(app.ui_trim_after_secs, 45);
+    assert!(app.is_light_theme);
+
+    // 非表示へ移行すると idle_generation が進みハンドルが保持される
+    let _ = app.update(Message::Ipc(IpcEvent::Message(DaemonToUi::Hide)));
+    assert!(!app.visible);
+    let hidden_gen = app.idle_generation;
+    assert_eq!(hidden_gen, 1);
+    assert_eq!(app.idle_task_handles.len(), 2);
+
+    // 非表示中でもテーマ変更のみ（idle 秒数が同じ）の ConfigUpdated では idle_generation が変化しない
+    let _ = app.update(Message::Ipc(IpcEvent::Message(DaemonToUi::ConfigUpdated {
+        ui_idle_timeout_secs: 600,
+        reset_ime_on_show: true,
+        monitor_policy: MonitorPolicy::Cursor,
+        theme: kasumi_core::ThemePreference::Dark,
+        ui_trim_after_secs: 45,
+    })));
+    assert!(!app.is_light_theme);
+    assert_eq!(app.idle_generation, hidden_gen);
+
+    // 再表示すると保持していた idle_task_handles が abort & clear される
+    let _ = app.update(Message::Ipc(IpcEvent::Message(DaemonToUi::Show)));
+    assert!(app.visible);
+    assert!(app.idle_task_handles.is_empty());
+}
+
+#[test]
+fn duplicate_or_disabled_idle_trim_is_ignored() {
+    let dir = std::env::temp_dir().join(format!("kasumi-dup-trim-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let icon_path = dir.join("sample.png");
+    std::fs::write(&icon_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+    // 重複 IdleTrim 無視テスト
+    let (mut app, _) = KasumiApp::new(sample_config(true));
+    let gen = app.idle_generation;
+    assert!(app.icon_cache.get_or_load(&icon_path).is_some());
+    let _ = app.update(Message::IdleTrim(gen));
+    assert!(app.working_set_trimmed);
+    assert!(app.icon_cache.is_empty());
+
+    // 再度アイコンをキャッシュした状態で同じ gen の IdleTrim を再送しても無視される
+    assert!(app.icon_cache.get_or_load(&icon_path).is_some());
+    let _ = app.update(Message::IdleTrim(gen));
+    assert!(!app.icon_cache.is_empty());
+
+    // ui_trim_after_secs == 0 の場合は IdleTrim が無視される
+    let mut disabled_cfg = sample_config(true);
+    disabled_cfg.ui_trim_after_secs = 0;
+    let (mut app2, _) = KasumiApp::new(disabled_cfg);
+    let gen2 = app2.idle_generation;
+    assert!(app2.icon_cache.get_or_load(&icon_path).is_some());
+    let _ = app2.update(Message::IdleTrim(gen2));
+    assert!(!app2.working_set_trimmed);
+    assert!(!app2.icon_cache.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -191,8 +191,7 @@ impl KasumiApp {
     }
 
     pub(super) fn view(&self) -> Element<'_, Message> {
-        let current_theme = self.theme();
-        let tokens = theme::tokens_for_theme(&current_theme);
+        let tokens = theme::palette(self.is_light_theme);
 
         let search_bar = text_input(
             "アプリを検索、計算 (1980*1.1)、コマンド (>)...",
