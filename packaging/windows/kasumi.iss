@@ -3,7 +3,7 @@
 ; optional login autostart, clean upgrade/uninstall process termination, and silent mode.
 
 #ifndef AppVersion
-  #define AppVersion "0.4.2"
+  #define AppVersion "0.4.3"
 #endif
 
 [Setup]
