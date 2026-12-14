@@ -93,3 +93,7 @@ codegen-units = 1
 strip = true
 opt-level = "s"
 panic = "abort"
+
+# Workaround for iced_winit 0.13.0 Windows hidden-window WaitUntil busy-loop bug
+[patch.crates-io]
+iced_winit = { path = "patches/iced_winit" }

@@ -191,6 +191,12 @@ impl KasumiApp {
     }
 
     pub(super) fn view(&self) -> Element<'_, Message> {
+        // Return an empty view while hidden so widgets like text_input do not
+        // schedule cursor-blink redraw timers (ControlFlow::WaitUntil).
+        if !self.visible {
+            return Space::new(0, 0).into();
+        }
+
         let tokens = theme::palette(self.is_light_theme);
 
         let search_bar = text_input(
