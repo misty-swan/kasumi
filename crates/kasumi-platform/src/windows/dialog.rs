@@ -3,7 +3,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_CANCELLED, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -36,13 +36,9 @@ impl ComInitGuard {
             Ok(Self {
                 should_uninit: true,
             })
-        } else if hr == RPC_E_CHANGED_MODE {
-            Ok(Self {
-                should_uninit: false,
-            })
         } else {
             Err(PlatformError::Os(format!(
-                "CoInitializeEx failed: {}",
+                "CoInitializeEx(STA) failed: {}",
                 windows::core::Error::from(hr)
             )))
         }
@@ -71,48 +67,64 @@ impl Drop for CoTaskMemPwstr {
     }
 }
 
+fn pick_folder_on_sta(title: &str) -> Result<Option<PathBuf>, PlatformError> {
+    let _com_guard = ComInitGuard::initialize_sta()?;
+
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(|err| {
+                PlatformError::Os(format!("CoCreateInstance(FileOpenDialog) failed: {err}"))
+            })?;
+
+        let options = dialog
+            .GetOptions()
+            .map_err(|err| PlatformError::Os(format!("IFileOpenDialog::GetOptions failed: {err}")))?;
+        dialog
+            .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .map_err(|err| PlatformError::Os(format!("IFileOpenDialog::SetOptions failed: {err}")))?;
+
+        if !title.is_empty() {
+            let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            dialog
+                .SetTitle(PCWSTR(wide_title.as_ptr()))
+                .map_err(|err| PlatformError::Os(format!("IFileOpenDialog::SetTitle failed: {err}")))?;
+        }
+
+        if let Err(err) = dialog.Show(None) {
+            if err.code() == ERROR_CANCELLED.to_hresult() {
+                return Ok(None);
+            }
+            return Err(PlatformError::Os(format!("IFileOpenDialog::Show failed: {err}")));
+        }
+
+        let item = dialog
+            .GetResult()
+            .map_err(|err| PlatformError::Os(format!("IFileOpenDialog::GetResult failed: {err}")))?;
+
+        let raw_path = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(|err| PlatformError::Os(format!("IShellItem::GetDisplayName failed: {err}")))?;
+        let path_guard = CoTaskMemPwstr(raw_path);
+
+        if path_guard.0.is_null() {
+            return Err(PlatformError::Os(
+                "IShellItem::GetDisplayName returned a null pointer".to_string(),
+            ));
+        }
+
+        let os_path = OsString::from_wide(path_guard.0.as_wide());
+        Ok(Some(PathBuf::from(os_path)))
+    }
+}
+
 impl DialogHelper for WindowsDialogHelper {
     fn pick_folder(&self, title: &str) -> Result<Option<PathBuf>, PlatformError> {
-        let _com_guard = ComInitGuard::initialize_sta()?;
-
-        unsafe {
-            let dialog: IFileOpenDialog =
-                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(|err| {
-                    PlatformError::Os(format!("CoCreateInstance(FileOpenDialog) failed: {err}"))
-                })?;
-
-            let options = dialog
-                .GetOptions()
-                .map_err(|err| PlatformError::Os(format!("IFileOpenDialog::GetOptions failed: {err}")))?;
-            dialog
-                .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
-                .map_err(|err| PlatformError::Os(format!("IFileOpenDialog::SetOptions failed: {err}")))?;
-
-            if !title.is_empty() {
-                let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-                dialog
-                    .SetTitle(PCWSTR(wide_title.as_ptr()))
-                    .map_err(|err| PlatformError::Os(format!("IFileOpenDialog::SetTitle failed: {err}")))?;
-            }
-
-            if let Err(err) = dialog.Show(None) {
-                if err.code() == ERROR_CANCELLED.to_hresult() {
-                    return Ok(None);
-                }
-                return Err(PlatformError::Os(format!("IFileOpenDialog::Show failed: {err}")));
-            }
-
-            let item = dialog
-                .GetResult()
-                .map_err(|err| PlatformError::Os(format!("IFileOpenDialog::GetResult failed: {err}")))?;
-
-            let raw_path = item
-                .GetDisplayName(SIGDN_FILESYSPATH)
-                .map_err(|err| PlatformError::Os(format!("IShellItem::GetDisplayName failed: {err}")))?;
-            let path_guard = CoTaskMemPwstr(raw_path);
-
-            let os_path = OsString::from_wide(path_guard.0.as_wide());
-            Ok(Some(PathBuf::from(os_path)))
-        }
+        let owned_title = title.to_string();
+        std::thread::Builder::new()
+            .name("kasumi-sta-dialog".to_string())
+            .spawn(move || pick_folder_on_sta(&owned_title))
+            .map_err(|err| PlatformError::Os(format!("failed to spawn STA dialog thread: {err}")))?
+            .join()
+            .map_err(|_| PlatformError::Os("STA dialog thread panicked".to_string()))?
     }
 }

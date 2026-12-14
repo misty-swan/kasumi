@@ -234,18 +234,18 @@ static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Atomically writes `content` to `path` by writing and syncing a sibling temporary file
 /// before replacing the destination.
 pub fn atomic_write_file(path: &Path, content: &[u8]) -> Result<(), PlatformError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
     let file_name = path.file_name().ok_or_else(|| {
         PlatformError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("target path has no file name: {}", path.display()),
         ))
     })?;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
 
     let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_name = file_name.to_os_string();
@@ -327,5 +327,19 @@ mod tests {
     fn atomic_write_file_rejects_path_without_filename() {
         let res = atomic_write_file(Path::new(""), b"data");
         assert!(res.is_err());
+
+        let nonexistent_parent = std::env::temp_dir().join(format!(
+            "kasumi-atomic-invalid-parent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&nonexistent_parent);
+        let invalid_target = nonexistent_parent.join("..");
+        assert!(invalid_target.file_name().is_none());
+        let res2 = atomic_write_file(&invalid_target, b"data");
+        assert!(res2.is_err());
+        assert!(
+            !nonexistent_parent.exists(),
+            "parent directory must not be created before validating file_name"
+        );
     }
 }

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_LOCK_VIOLATION,
+    ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Security::{
     AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
@@ -69,7 +69,17 @@ pub fn trim_working_set() {
     }
 }
 
-/// Atomically replaces `dst` with `src` using `MoveFileExW` with write-through and up to 3 retries.
+/// Returns `true` if a `MoveFileExW` error is a transient contention/lock error worth retrying.
+fn is_transient_move_error(err: &windows::core::Error) -> bool {
+    let code = err.code();
+    code == ERROR_ACCESS_DENIED.to_hresult()
+        || code == ERROR_SHARING_VIOLATION.to_hresult()
+        || code == ERROR_LOCK_VIOLATION.to_hresult()
+}
+
+/// Atomically replaces `dst` with `src` using `MoveFileExW` with write-through and up to 3 retries
+/// on transient lock/sharing errors (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`,
+/// `ERROR_LOCK_VIOLATION`).
 ///
 /// On failure after all retries, removes `src` as best-effort cleanup before returning the error.
 pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), PlatformError> {
@@ -102,9 +112,12 @@ pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), PlatformError> 
         match res {
             Ok(()) => return Ok(()),
             Err(err) => {
+                let retryable = is_transient_move_error(&err);
                 last_err = Some(err);
-                if attempt < 2 {
+                if retryable && attempt < 2 {
                     std::thread::sleep(Duration::from_millis(25));
+                } else {
+                    break;
                 }
             }
         }

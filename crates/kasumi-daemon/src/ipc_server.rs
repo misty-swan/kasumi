@@ -203,6 +203,143 @@ impl IpcServer {
     }
 }
 
+/// デーモン制御タスクへの要求送信および応答待機のタイムアウト。
+const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn request_reload_config(
+    control_tx: Option<&mpsc::Sender<DaemonControlRequest>>,
+    timeout: std::time::Duration,
+) -> DaemonToUi {
+    let Some(ctrl) = control_tx else {
+        return DaemonToUi::ConfigReloadResult {
+            ok: false,
+            hotkey_label: String::new(),
+            hotkey_conflict: false,
+            autostart_synced: false,
+            rescan_triggered: false,
+            error: Some("デーモン制御チャネルが未接続です".to_string()),
+        };
+    };
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    match tokio::time::timeout(
+        timeout,
+        ctrl.send(DaemonControlRequest::ReloadConfig { reply: reply_tx }),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return DaemonToUi::ConfigReloadResult {
+                ok: false,
+                hotkey_label: String::new(),
+                hotkey_conflict: false,
+                autostart_synced: false,
+                rescan_triggered: false,
+                error: Some("デーモン制御チャネルが閉じられています".to_string()),
+            };
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "timed out sending ReloadConfig to daemon control task"
+            );
+            return DaemonToUi::ConfigReloadResult {
+                ok: false,
+                hotkey_label: String::new(),
+                hotkey_conflict: false,
+                autostart_synced: false,
+                rescan_triggered: false,
+                error: Some("デーモン制御タスクへのリロード要求がタイムアウトしました".to_string()),
+            };
+        }
+    }
+
+    match tokio::time::timeout(timeout, reply_rx).await {
+        Ok(Ok(outcome)) => DaemonToUi::ConfigReloadResult {
+            ok: outcome.ok,
+            hotkey_label: outcome.hotkey_label,
+            hotkey_conflict: outcome.hotkey_conflict,
+            autostart_synced: outcome.autostart_synced,
+            rescan_triggered: outcome.rescan_triggered,
+            error: outcome.error,
+        },
+        Ok(Err(_)) => DaemonToUi::ConfigReloadResult {
+            ok: false,
+            hotkey_label: String::new(),
+            hotkey_conflict: false,
+            autostart_synced: false,
+            rescan_triggered: false,
+            error: Some("デーモンからのリロード応答を受信できませんでした".to_string()),
+        },
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "timed out waiting for ReloadConfig response from daemon control task"
+            );
+            DaemonToUi::ConfigReloadResult {
+                ok: false,
+                hotkey_label: String::new(),
+                hotkey_conflict: false,
+                autostart_synced: false,
+                rescan_triggered: false,
+                error: Some("デーモンからのリロード応答がタイムアウトしました".to_string()),
+            }
+        }
+    }
+}
+
+async fn request_daemon_status(
+    control_tx: Option<&mpsc::Sender<DaemonControlRequest>>,
+    timeout: std::time::Duration,
+) -> DaemonToUi {
+    let fallback = || DaemonToUi::DaemonStatus {
+        hotkey_label: String::new(),
+        hotkey_conflict: false,
+        autostart_enabled: false,
+        is_scanning: false,
+    };
+
+    let Some(ctrl) = control_tx else {
+        return fallback();
+    };
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    match tokio::time::timeout(
+        timeout,
+        ctrl.send(DaemonControlRequest::GetDaemonStatus { reply: reply_tx }),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return fallback(),
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "timed out sending GetDaemonStatus to daemon control task"
+            );
+            return fallback();
+        }
+    }
+
+    match tokio::time::timeout(timeout, reply_rx).await {
+        Ok(Ok(status)) => DaemonToUi::DaemonStatus {
+            hotkey_label: status.hotkey_label,
+            hotkey_conflict: status.hotkey_conflict,
+            autostart_enabled: status.autostart_enabled,
+            is_scanning: status.is_scanning,
+        },
+        Ok(Err(_)) => fallback(),
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "timed out waiting for GetDaemonStatus response from daemon control task"
+            );
+            fallback()
+        }
+    }
+}
+
 async fn handle_connection<S>(
     stream: S,
     providers: Arc<Vec<Arc<dyn Provider>>>,
@@ -313,100 +450,25 @@ async fn handle_connection<S>(
                 }
             }
             UiToDaemon::ReloadConfig => {
-                let reply = if let Some(ref ctrl) = control_tx {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    if ctrl
-                        .send(DaemonControlRequest::ReloadConfig { reply: reply_tx })
-                        .await
-                        .is_ok()
-                    {
-                        match reply_rx.await {
-                            Ok(outcome) => DaemonToUi::ConfigReloadResult {
-                                ok: outcome.ok,
-                                hotkey_label: outcome.hotkey_label,
-                                hotkey_conflict: outcome.hotkey_conflict,
-                                autostart_synced: outcome.autostart_synced,
-                                rescan_triggered: outcome.rescan_triggered,
-                                error: outcome.error,
-                            },
-                            Err(_) => DaemonToUi::ConfigReloadResult {
-                                ok: false,
-                                hotkey_label: String::new(),
-                                hotkey_conflict: false,
-                                autostart_synced: false,
-                                rescan_triggered: false,
-                                error: Some("デーモンからのリロード応答を受信できませんでした".to_string()),
-                            },
-                        }
-                    } else {
-                        DaemonToUi::ConfigReloadResult {
-                            ok: false,
-                            hotkey_label: String::new(),
-                            hotkey_conflict: false,
-                            autostart_synced: false,
-                            rescan_triggered: false,
-                            error: Some("デーモン制御チャネルが閉じられています".to_string()),
-                        }
-                    }
-                } else {
-                    DaemonToUi::ConfigReloadResult {
-                        ok: false,
-                        hotkey_label: String::new(),
-                        hotkey_conflict: false,
-                        autostart_synced: false,
-                        rescan_triggered: false,
-                        error: Some("デーモン制御チャネルが未接続です".to_string()),
-                    }
-                };
+                let reply = request_reload_config(control_tx.as_ref(), CONTROL_REQUEST_TIMEOUT).await;
                 if tx.send(reply).await.is_err() {
                     break;
                 }
             }
             UiToDaemon::GetDaemonStatus => {
-                let reply = if let Some(ref ctrl) = control_tx {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    if ctrl
-                        .send(DaemonControlRequest::GetDaemonStatus { reply: reply_tx })
-                        .await
-                        .is_ok()
-                    {
-                        match reply_rx.await {
-                            Ok(status) => DaemonToUi::DaemonStatus {
-                                hotkey_label: status.hotkey_label,
-                                hotkey_conflict: status.hotkey_conflict,
-                                autostart_enabled: status.autostart_enabled,
-                                is_scanning: status.is_scanning,
-                            },
-                            Err(_) => DaemonToUi::DaemonStatus {
-                                hotkey_label: String::new(),
-                                hotkey_conflict: false,
-                                autostart_enabled: false,
-                                is_scanning: false,
-                            },
-                        }
-                    } else {
-                        DaemonToUi::DaemonStatus {
-                            hotkey_label: String::new(),
-                            hotkey_conflict: false,
-                            autostart_enabled: false,
-                            is_scanning: false,
-                        }
-                    }
-                } else {
-                    DaemonToUi::DaemonStatus {
-                        hotkey_label: String::new(),
-                        hotkey_conflict: false,
-                        autostart_enabled: false,
-                        is_scanning: false,
-                    }
-                };
+                let reply = request_daemon_status(control_tx.as_ref(), CONTROL_REQUEST_TIMEOUT).await;
                 if tx.send(reply).await.is_err() {
                     break;
                 }
             }
             UiToDaemon::RebuildIndex => {
                 if let Some(ref ctrl) = control_tx {
-                    let _ = ctrl.try_send(DaemonControlRequest::RebuildIndex);
+                    if let Err(err) = ctrl.try_send(DaemonControlRequest::RebuildIndex) {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to enqueue RebuildIndex to daemon control task"
+                        );
+                    }
                 }
                 if tx.send(DaemonToUi::Pong).await.is_err() {
                     break;
@@ -414,7 +476,12 @@ async fn handle_connection<S>(
             }
             UiToDaemon::OpenSettings => {
                 if let Some(ref ctrl) = control_tx {
-                    let _ = ctrl.try_send(DaemonControlRequest::OpenSettings);
+                    if let Err(err) = ctrl.try_send(DaemonControlRequest::OpenSettings) {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to enqueue OpenSettings to daemon control task"
+                        );
+                    }
                 }
                 if tx.send(DaemonToUi::Pong).await.is_err() {
                     break;
@@ -498,4 +565,80 @@ fn execute_across_providers(
     Err(last_not_found.unwrap_or_else(|| {
         CoreError::NotFound(format!("対象アイテムが見つかりません: {item_id}"))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn reload_config_times_out_on_full_channel_and_unanswered_reply() {
+        let timeout = Duration::from_millis(20);
+
+        // 1. 制御チャネルが満杯で send タイムアウト
+        let (tx, _rx) = mpsc::channel::<DaemonControlRequest>(1);
+        tx.try_send(DaemonControlRequest::RebuildIndex).unwrap();
+        let resp = request_reload_config(Some(&tx), timeout).await;
+        match resp {
+            DaemonToUi::ConfigReloadResult { ok, error, .. } => {
+                assert!(!ok);
+                assert!(error.as_deref().unwrap_or("").contains("タイムアウト"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // 2. 送信成功後に reply_rx が応答せずタイムアウト
+        let (tx2, mut rx2) = mpsc::channel::<DaemonControlRequest>(1);
+        let holder = tokio::spawn(async move {
+            let _req = rx2.recv().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        let resp2 = request_reload_config(Some(&tx2), timeout).await;
+        match resp2 {
+            DaemonToUi::ConfigReloadResult { ok, error, .. } => {
+                assert!(!ok);
+                assert!(error.as_deref().unwrap_or("").contains("タイムアウト"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let _ = holder.await;
+    }
+
+    #[tokio::test]
+    async fn daemon_status_returns_fallback_on_timeout() {
+        let timeout = Duration::from_millis(20);
+
+        // 1. 制御チャネルが満杯で send タイムアウト
+        let (tx, _rx) = mpsc::channel::<DaemonControlRequest>(1);
+        tx.try_send(DaemonControlRequest::OpenSettings).unwrap();
+        let resp = request_daemon_status(Some(&tx), timeout).await;
+        assert_eq!(
+            resp,
+            DaemonToUi::DaemonStatus {
+                hotkey_label: String::new(),
+                hotkey_conflict: false,
+                autostart_enabled: false,
+                is_scanning: false,
+            }
+        );
+
+        // 2. 送信成功後に reply_rx が応答せずタイムアウト
+        let (tx2, mut rx2) = mpsc::channel::<DaemonControlRequest>(1);
+        let holder = tokio::spawn(async move {
+            let _req = rx2.recv().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        let resp2 = request_daemon_status(Some(&tx2), timeout).await;
+        assert_eq!(
+            resp2,
+            DaemonToUi::DaemonStatus {
+                hotkey_label: String::new(),
+                hotkey_conflict: false,
+                autostart_enabled: false,
+                is_scanning: false,
+            }
+        );
+        let _ = holder.await;
+    }
 }

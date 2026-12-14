@@ -25,6 +25,9 @@ const UI_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// 異常状態の UI 子プロセスを強制終了する際に待機する最大時間。
 const CHILD_KILL_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// UI プロセスへの `ConfigUpdated` 送信で `control_task` がハングするのを防ぐタイムアウト。
+const CONFIG_UPDATE_SEND_TIMEOUT: Duration = Duration::from_millis(200);
+
 struct UiState {
     child: Option<Child>,
     pid: Option<u32>,
@@ -433,17 +436,24 @@ impl UiManager {
             state.ipc_tx.clone()
         };
         if let Some(tx) = tx {
-            if let Err(err) = tx
-                .send(DaemonToUi::ConfigUpdated {
-                    ui_idle_timeout_secs,
-                    reset_ime_on_show,
-                    monitor_policy,
-                    theme,
-                    ui_trim_after_secs,
-                })
-                .await
-            {
-                tracing::debug!(error = %err, "failed to send ConfigUpdated to UI");
+            let msg = DaemonToUi::ConfigUpdated {
+                ui_idle_timeout_secs,
+                reset_ime_on_show,
+                monitor_policy,
+                theme,
+                ui_trim_after_secs,
+            };
+            match tokio::time::timeout(CONFIG_UPDATE_SEND_TIMEOUT, tx.send(msg)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "failed to send ConfigUpdated to UI");
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_ms = CONFIG_UPDATE_SEND_TIMEOUT.as_millis() as u64,
+                        "timed out sending ConfigUpdated to UI"
+                    );
+                }
             }
         }
     }
@@ -551,7 +561,7 @@ impl UiManager {
 pub fn spawn_settings_process(config_path: Option<&Path>) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|err| format!("実行ファイルのパス取得に失敗しました: {err}"))?;
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = Command::new(exe);
     cmd.arg("--settings");
     if let Some(path) = config_path {
         cmd.arg("--config").arg(path);
@@ -559,12 +569,20 @@ pub fn spawn_settings_process(config_path: Option<&Path>) -> Result<(), String> 
     cmd.stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|err| format!("設定ウィンドウの起動に失敗しました: {err}"))?;
+    if let Some(pid) = child.id() {
+        kasumi_platform::default_window_helper().allow_set_foreground(pid);
+    }
+    tokio::spawn(async move {
+        if let Err(err) = child.wait().await {
+            tracing::debug!(error = %err, "failed waiting for settings child process");
+        }
+    });
     Ok(())
 }
 
@@ -699,6 +717,35 @@ mod tests {
             }
             other => panic!("unexpected updated ConfigUpdated: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn notify_config_updated_full_does_not_hang_when_channel_is_full() {
+        let helper = Arc::new(TestWindowHelper::new(true));
+        let mgr = UiManager::new(helper);
+        let (tx, _rx) = mpsc::channel(1);
+        // attach_client が初回の ConfigUpdated を 1 件送り、チャネルを満杯にする
+        let _cid = mgr.attach_client(tx).await;
+
+        let started = Instant::now();
+        mgr.notify_config_updated_full(
+            900,
+            30,
+            true,
+            MonitorPolicy::Cursor,
+            kasumi_core::ThemePreference::Light,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "notify_config_updated_full should time out quickly instead of hanging (elapsed={elapsed:?})"
+        );
+
+        let st = mgr.state.lock().await;
+        assert_eq!(st.ui_idle_timeout_secs, 900);
+        assert_eq!(st.ui_trim_after_secs, 30);
+        assert_eq!(st.theme, kasumi_core::ThemePreference::Light);
     }
 }
 

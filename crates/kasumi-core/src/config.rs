@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, Item, Table, Value};
@@ -507,6 +508,13 @@ pub fn render_updated_config_toml(
     Ok(doc.to_string())
 }
 
+static CONFIG_SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` if `raw` is syntactically valid TOML for comment-preserving updates.
+pub fn is_valid_toml_document(raw: &str) -> bool {
+    raw.parse::<DocumentMut>().is_ok()
+}
+
 /// Saves `config` to `path` while preserving existing comments and formatting.
 ///
 /// If an existing file at `path` contains invalid TOML syntax, its raw contents are backed up
@@ -520,7 +528,7 @@ pub fn save_config_preserving_comments(path: &Path, config: &Config) -> Result<(
     };
 
     if let Some(ref raw) = existing_raw {
-        if raw.parse::<DocumentMut>().is_err() {
+        if !is_valid_toml_document(raw) {
             let mut bak_os = path.as_os_str().to_os_string();
             bak_os.push(".bak");
             let bak_path = PathBuf::from(bak_os);
@@ -536,15 +544,22 @@ pub fn save_config_preserving_comments(path: &Path, config: &Config) -> Result<(
         }
     }
 
+    let seq = CONFIG_SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp_path = PathBuf::from(tmp_os);
 
-    {
+    let write_res = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(rendered.as_bytes())?;
         file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::Io(err));
     }
 
     if let Err(err) = fs::rename(&tmp_path, path) {

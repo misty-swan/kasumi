@@ -163,6 +163,14 @@ impl Drop for ScanStateGuard<'_> {
     }
 }
 
+fn normalized_hotkey_label(raw_hotkey: &str) -> String {
+    HotkeySpec::parse(raw_hotkey)
+        .unwrap_or_else(|_| {
+            HotkeySpec::parse("Alt+Space").expect("default hotkey must be valid")
+        })
+        .display_label()
+}
+
 fn register_hotkey(
     listener: &Arc<dyn HotkeyListener>,
     raw_hotkey: &str,
@@ -413,7 +421,7 @@ pub async fn run_daemon_with_options(
         notify_tray(
             &shared_state,
             "Kasumi ホットキー競合",
-            &format!("{hotkey_label} は他のアプリで使用中です。クリックして config.toml を変更できます。"),
+            &format!("{hotkey_label} は他のアプリで使用中です。クリックして設定画面を開けます。"),
             true,
         );
     } else if is_first_run && !options.show_on_startup {
@@ -878,6 +886,21 @@ fn toggle_autostart(ctx: &ControlContext) {
 
 fn update_autostart_in_file(path: &Path, config: &Config) -> Option<String> {
     let existing = std::fs::read_to_string(path).ok();
+    if let Some(ref raw) = existing {
+        if !kasumi_core::config::is_valid_toml_document(raw) {
+            let mut bak_os = path.as_os_str().to_os_string();
+            bak_os.push(".bak");
+            let bak_path = PathBuf::from(bak_os);
+            if let Err(err) = kasumi_platform::atomic_write_file(&bak_path, raw.as_bytes()) {
+                tracing::warn!(
+                    path = %bak_path.display(),
+                    error = %err,
+                    "failed to back up corrupt config.toml before autostart toggle"
+                );
+                return None;
+            }
+        }
+    }
     let rendered = match kasumi_core::render_updated_config_toml(existing.as_deref(), config) {
         Ok(text) => text,
         Err(err) => {
@@ -973,8 +996,11 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) -> R
         )
     };
 
+    let hotkey_changed =
+        normalized_hotkey_label(&new_config.hotkey) != normalized_hotkey_label(&old_config.hotkey);
+    let mut outcome_hotkey_conflict = old_conflict;
     let mut conflict_notify: Option<String> = None;
-    if new_config.hotkey != old_config.hotkey || old_conflict {
+    if hotkey_changed || old_conflict {
         {
             let mut guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(old_h) = guard.hotkey_handle.take() {
@@ -983,7 +1009,7 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) -> R
         }
         let (handle, label, conflict) =
             register_hotkey(&ctx.hotkey_listener, &new_config.hotkey, ctx.hotkey_tx.clone());
-        if conflict && new_config.hotkey != old_config.hotkey {
+        if conflict && hotkey_changed {
             tracing::warn!(
                 attempted = %label,
                 rollback_to = %old_config.hotkey,
@@ -995,7 +1021,8 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) -> R
             if !rb_conflict {
                 guard.hotkey_handle = rb_handle;
                 guard.hotkey_label = rb_label.clone();
-                guard.hotkey_conflict = true;
+                guard.hotkey_conflict = false;
+                outcome_hotkey_conflict = true;
                 new_config.hotkey = old_config.hotkey.clone();
                 conflict_notify = Some(format!(
                     "{label} は他のアプリで使用中のため、元の {rb_label} に戻しました。"
@@ -1004,6 +1031,7 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) -> R
                 guard.hotkey_handle = None;
                 guard.hotkey_label = label.clone();
                 guard.hotkey_conflict = true;
+                outcome_hotkey_conflict = true;
                 conflict_notify = Some(format!(
                     "{label} は他のアプリで使用中です。設定から別のホットキーへ変更できます。"
                 ));
@@ -1018,6 +1046,7 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) -> R
             guard.hotkey_handle = handle;
             guard.hotkey_label = label;
             guard.hotkey_conflict = conflict;
+            outcome_hotkey_conflict = conflict;
         }
     }
 
@@ -1078,7 +1107,7 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) -> R
         None
     };
 
-    let (final_hotkey_label, final_hotkey_conflict) = {
+    let final_hotkey_label = {
         let mut guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.autostart_enabled = next_autostart;
         if dirs_changed {
@@ -1086,7 +1115,7 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) -> R
         }
         guard.config = new_config;
         guard.sync_tray();
-        (guard.hotkey_label.clone(), guard.hotkey_conflict)
+        guard.hotkey_label.clone()
     };
 
     if let Some(msg) = conflict_notify {
@@ -1102,7 +1131,7 @@ async fn reload_config_if_changed(ctx: &ControlContext, from_watcher: bool) -> R
     ReloadOutcome {
         ok: true,
         hotkey_label: final_hotkey_label,
-        hotkey_conflict: final_hotkey_conflict,
+        hotkey_conflict: outcome_hotkey_conflict,
         autostart_synced,
         rescan_triggered,
         error: None,
@@ -1733,11 +1762,35 @@ mod tests {
         {
             let guard = shared.lock().unwrap();
             assert!(guard.hotkey_handle.is_some());
-            assert!(guard.hotkey_conflict);
+            assert!(
+                !guard.hotkey_conflict,
+                "persistent daemon state must clear hotkey_conflict after successful rollback"
+            );
             assert_eq!(guard.hotkey_label, "Alt+Space");
             assert_eq!(guard.config.hotkey, "Alt+Space");
             assert_eq!(guard.config.ui_trim_after_secs, 42);
         }
+        assert!(
+            !tray.states.lock().unwrap().last().unwrap().hotkey_conflict,
+            "tray state must reflect non-conflicted rolled-back hotkey"
+        );
+
+        // 大文字小文字違いの同一ホットキーでは再登録が走らないこと（正規化ラベル比較）
+        let mut same_norm_cfg = Config::default();
+        same_norm_cfg.hotkey = "alt+space".to_string();
+        same_norm_cfg.ui_trim_after_secs = 42;
+        let same_toml = kasumi_core::render_updated_config_toml(None, &same_norm_cfg).unwrap();
+        kasumi_platform::atomic_write_file(&cfg_path, same_toml.as_bytes()).unwrap();
+
+        let outcome2 = reload_config_if_changed(&ctx, false).await;
+        assert!(outcome2.ok);
+        assert!(!outcome2.hotkey_conflict);
+        assert_eq!(outcome2.hotkey_label, "Alt+Space");
+        assert_eq!(
+            hotkey_listener.registered.lock().unwrap().len(),
+            2,
+            "normalized identical hotkey must not trigger re-registration"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1751,6 +1804,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.toml");
+        let bak_path = dir.join("config.toml.bak");
 
         let initial = "# custom comment\nhotkey = \"Alt+Space\"\nautostart = false\n";
         std::fs::write(&cfg_path, initial).unwrap();
@@ -1760,12 +1814,26 @@ mod tests {
         let updated = update_autostart_in_file(&cfg_path, &cfg).expect("atomic write should succeed");
         assert!(updated.contains("# custom comment"));
         assert!(updated.contains("autostart = true"));
+        assert!(!bak_path.exists());
 
         let on_disk = std::fs::read_to_string(&cfg_path).unwrap();
         assert_eq!(on_disk, updated);
 
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(entries.len(), 1, "no temporary files should remain");
+
+        // 構文破損時は .bak へ退避してから再生成・保存されること
+        let broken = "hotkey = [unclosed";
+        std::fs::write(&cfg_path, broken).unwrap();
+        cfg.autostart = false;
+        let recovered =
+            update_autostart_in_file(&cfg_path, &cfg).expect("recovery write should succeed");
+        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), broken);
+        assert!(recovered.contains("autostart = false"));
+        assert_eq!(
+            kasumi_core::config::load_config(Some(&cfg_path)).unwrap(),
+            cfg
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
