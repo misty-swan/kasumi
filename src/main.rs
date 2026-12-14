@@ -23,6 +23,7 @@ enum Mode {
     Show,
     Toggle,
     Ui,
+    Settings,
     EnableAutostart,
     DisableAutostart,
     CheckUpdate,
@@ -55,6 +56,7 @@ fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<CliArgs, Stri
             "--show" => set_mode(&mut mode, Mode::Show)?,
             "--toggle" => set_mode(&mut mode, Mode::Toggle)?,
             "--ui" => set_mode(&mut mode, Mode::Ui)?,
+            "--settings" => set_mode(&mut mode, Mode::Settings)?,
             "--hidden" => ui_hidden = true,
             "--enable-autostart" => set_mode(&mut mode, Mode::EnableAutostart)?,
             "--disable-autostart" => set_mode(&mut mode, Mode::DisableAutostart)?,
@@ -95,7 +97,7 @@ fn set_mode(slot: &mut Option<Mode>, next: Mode) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "Kasumi v{VERSION} - Lightweight, keyboard-first application launcher\n\nUSAGE:\n    kasumi [MODE] [OPTIONS]\n\nMODES:\n    (引数なし)             未起動なら起動して画面表示、常駐中ならランチャーを表示\n    --daemon               バックグラウンドでサイレント常駐\n    --show                 ランチャーを表示（未起動ならデーモン起動＋表示）\n    --toggle               ランチャー表示/非表示を切替（未起動なら起動＋表示）\n    --ui [--hidden]        検索ウィンドウ UI プロセスとして起動\n    --enable-autostart     OS ログイン時の自動起動を有効化\n    --disable-autostart    OS ログイン時の自動起動を無効化\n    --check-update         GitHub Releases の最新バージョンを確認\n    --update               最新バージョンをダウンロード・検証して自己更新\n\nOPTIONS:\n    --config <PATH>        使用する config.toml のパスを指定\n    -V, --version          バージョン情報を表示\n    -h, --help             このヘルプメッセージを表示"
+        "Kasumi v{VERSION} - Lightweight, keyboard-first application launcher\n\nUSAGE:\n    kasumi [MODE] [OPTIONS]\n\nMODES:\n    (引数なし)             未起動なら起動して画面表示、常駐中ならランチャーを表示\n    --daemon               バックグラウンドでサイレント常駐\n    --show                 ランチャーを表示（未起動ならデーモン起動＋表示）\n    --toggle               ランチャー表示/非表示を切替（未起動なら起動＋表示）\n    --ui [--hidden]        検索ウィンドウ UI プロセスとして起動\n    --settings             設定ウィンドウ (GUI) を開く\n    --enable-autostart     OS ログイン時の自動起動を有効化\n    --disable-autostart    OS ログイン時の自動起動を無効化\n    --check-update         GitHub Releases の最新バージョンを確認\n    --update               最新バージョンをダウンロード・検証して自己更新\n\nOPTIONS:\n    --config <PATH>        使用する config.toml のパスを指定\n    -V, --version          バージョン情報を表示\n    -h, --help             このヘルプメッセージを表示"
     );
 }
 
@@ -212,6 +214,30 @@ fn run_self_update() -> Result<(), String> {
     Ok(())
 }
 
+fn run_settings_window(config_path: Option<PathBuf>) -> Result<(), String> {
+    let mutex_name = kasumi_core::settings_mutex_name();
+    match kasumi_platform::try_acquire_single_instance(&mutex_name) {
+        Ok(Some(_guard)) => {
+            info!(
+                version = VERSION,
+                ?config_path,
+                "Kasumi 設定ウィンドウを起動します"
+            );
+            kasumi_ui::run_settings(config_path)
+        }
+        Ok(None) => {
+            info!(
+                mutex = %mutex_name,
+                "Kasumi 設定ウィンドウは既に起動しています。"
+            );
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "設定ウィンドウの多重起動防止ロック取得に失敗しました: {e}"
+        )),
+    }
+}
+
 fn main() -> ExitCode {
     kasumi_platform::harden_process_security();
     if let Some(code) = handle_early_v04_cli_flags() {
@@ -234,6 +260,7 @@ fn main() -> ExitCode {
         Mode::Toggle => run_or_signal(cli.config_path, true, Some(UiToDaemon::TriggerToggle)),
         Mode::Daemon => run_or_signal(cli.config_path, false, None),
         Mode::Ui => kasumi_ui::run_ui_with_options(cli.config_path, cli.ui_hidden).map_err(|e| format!("UI 実行エラー: {e}")),
+        Mode::Settings => run_settings_window(cli.config_path),
         Mode::EnableAutostart => run_enable_autostart(),
         Mode::DisableAutostart => run_disable_autostart(),
         Mode::CheckUpdate => run_check_update(),
@@ -283,6 +310,21 @@ mod tests {
         assert!(parse_args(os_args(&["kasumi", "--show", "--hidden"])).is_err());
         assert!(parse_args(os_args(&["kasumi", "--config"])).is_err());
         assert!(parse_args(os_args(&["kasumi", "--unknown"])).is_err());
+    }
+
+    #[test]
+    fn parses_settings_mode_and_rejects_conflicts() {
+        let s = parse_args(os_args(&["kasumi", "--settings"])).unwrap();
+        assert_eq!(s.mode, Mode::Settings);
+        assert_eq!(s.config_path, None);
+        assert!(!s.ui_hidden);
+
+        let s_cfg = parse_args(os_args(&["kasumi", "--settings", "--config", "custom.toml"])).unwrap();
+        assert_eq!(s_cfg.mode, Mode::Settings);
+        assert_eq!(s_cfg.config_path, Some(PathBuf::from("custom.toml")));
+
+        assert!(parse_args(os_args(&["kasumi", "--settings", "--daemon"])).unwrap_err().contains("複数指定"));
+        assert!(parse_args(os_args(&["kasumi", "--settings", "--hidden"])).is_err());
     }
 }
 

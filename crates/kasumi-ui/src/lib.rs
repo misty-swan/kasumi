@@ -3,6 +3,7 @@
 pub mod app;
 pub mod icon_lru;
 pub mod ipc_client;
+pub mod settings;
 pub mod theme;
 
 use std::path::PathBuf;
@@ -33,14 +34,16 @@ pub fn run_ui_with_options(
     let icons_dir = kasumi_core::icons_dir();
 
     tracing::info!(
-        "starting kasumi-ui (endpoint={}, idle_timeout={}s, start_hidden={})",
+        "starting kasumi-ui (endpoint={}, trim_after={}s, idle_timeout={}s, start_hidden={})",
         endpoint,
+        config.ui_trim_after_secs,
         config.ui_idle_timeout_secs,
         start_hidden
     );
 
     app::run(AppConfig {
         endpoint,
+        ui_trim_after_secs: config.ui_trim_after_secs,
         ui_idle_timeout_secs: config.ui_idle_timeout_secs,
         icons_dir,
         reset_ime_on_show: config.reset_ime_on_show,
@@ -49,4 +52,9 @@ pub fn run_ui_with_options(
     })?;
 
     Ok(())
+}
+
+/// Entry point for the standalone Kasumi settings GUI (`kasumi --settings`).
+pub fn run_settings(config_path: Option<PathBuf>) -> Result<(), String> {
+    settings::run(config_path)
 }
