@@ -11,8 +11,8 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shado
 use kasumi_core::{MonitorPolicy, ThemePreference};
 
 use crate::settings::state::{
-    is_web_engine_search_template, scan_dir_exists, MemoryPreset, SettingsCategory, StatusNotice,
-    ValidationReport, WebUrlPreset, HOTKEY_PRESETS,
+    is_web_engine_search_template, MemoryPreset, SettingsCategory, StatusNotice, ValidationReport,
+    WebUrlPreset, HOTKEY_PRESETS,
 };
 use crate::settings::{Message, SettingsApp};
 use crate::theme::{self, PaletteTokens};
@@ -176,7 +176,7 @@ fn view_general<'a>(app: &'a SettingsApp, report: &ValidationReport) -> Element<
 
     let hk_input_row = row![
         text_input("例: Alt+Space", &app.form.hotkey)
-            .on_input(Message::HotkeyChanged)
+            .on_input_maybe((!app.recording_hotkey).then_some(Message::HotkeyChanged))
             .padding(Padding::from([8, 10]))
             .size(14)
             .style(theme::search_input)
@@ -684,11 +684,10 @@ fn view_apps_search(app: &SettingsApp) -> Element<'_, Message> {
     } else {
         let mut list = Column::new().spacing(6);
         for (idx, dir) in app.form.extra_scan_dirs.iter().enumerate() {
-            let exists = scan_dir_exists(dir);
-            let badge = if exists {
-                pill_badge("OK", BadgeKind::Success)
-            } else {
-                pill_badge("未存在", BadgeKind::Danger)
+            let badge = match app.scan_dir_exists.get(dir.as_str()).copied() {
+                Some(true) => pill_badge("OK", BadgeKind::Success),
+                Some(false) => pill_badge("未存在", BadgeKind::Danger),
+                None => pill_badge("確認中", BadgeKind::Muted),
             };
             list = list.push(list_item_container(
                 row![
@@ -1126,6 +1125,13 @@ fn view_action_bar<'a>(app: &'a SettingsApp, report: &ValidationReport) -> Eleme
     let status_el: Element<'a, Message> = match &app.status {
         StatusNotice::Error(msg) => jp(msg.as_str()).size(12).style(danger_text_style).into(),
         StatusNotice::Warning(msg) => jp(msg.as_str()).size(12).style(warning_text_style).into(),
+        StatusNotice::Success(_) | StatusNotice::Info(_) if has_errors => jp(report
+            .first_blocking_error()
+            .unwrap_or("入力エラーがあります")
+            .to_string())
+            .size(12)
+            .style(danger_text_style)
+            .into(),
         StatusNotice::Success(msg) => jp(msg.as_str()).size(12).style(success_text_style).into(),
         StatusNotice::Info(msg) => jp(msg.as_str()).size(12).style(secondary_text_style).into(),
         StatusNotice::None => {

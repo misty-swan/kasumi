@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kasumi_core::{
-    read_frame, render_updated_config_toml, write_frame, Config, CoreError, DaemonToUi, UiToDaemon,
+    read_frame, render_updated_config_toml, write_frame, Config, DaemonToUi, UiToDaemon,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
@@ -87,9 +87,10 @@ pub fn save_config_file(path: &Path, config: &Config) -> Result<SaveFileOutcome,
 
     let mut backed_up_corrupt_file = false;
     let existing_for_render = match existing_raw {
-        Some(raw) => match kasumi_core::load_config(Some(path)) {
-            Ok(_) => Some(raw),
-            Err(CoreError::TomlDe(_)) => {
+        Some(raw) => {
+            if is_valid_toml_document(&raw, &sanitized) {
+                Some(raw)
+            } else {
                 let mut bak_os = path.as_os_str().to_os_string();
                 bak_os.push(".bak");
                 let bak_path = PathBuf::from(bak_os);
@@ -102,8 +103,7 @@ pub fn save_config_file(path: &Path, config: &Config) -> Result<SaveFileOutcome,
                 backed_up_corrupt_file = true;
                 None
             }
-            Err(_) => Some(raw),
-        },
+        }
         None => None,
     };
 
@@ -118,11 +118,23 @@ pub fn save_config_file(path: &Path, config: &Config) -> Result<SaveFileOutcome,
     })
 }
 
+/// 取得済みの設定ファイル文字列が TOML として構文妥当かをインメモリで検証する。
+fn is_valid_toml_document(raw: &str, sanitized: &Config) -> bool {
+    const PROBE_MARKER: &str = "# __kasumi_toml_probe_8f3a9c__";
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let probed = format!("{PROBE_MARKER}\n{body}");
+    match render_updated_config_toml(Some(&probed), sanitized) {
+        Ok(rendered) => rendered.starts_with(PROBE_MARKER),
+        Err(_) => false,
+    }
+}
+
 /// デーモンへワンショット `GetDaemonStatus` を送信して現在の状態を取得する。
 pub async fn fetch_daemon_status(endpoint: String) -> DaemonStatusOutcome {
     let stream = match connect(&endpoint).await {
         Ok(s) => s,
-        Err(_) => return DaemonStatusOutcome::DaemonNotRunning,
+        Err(ConnectError::NotRunning) => return DaemonStatusOutcome::DaemonNotRunning,
+        Err(ConnectError::Other(err)) => return DaemonStatusOutcome::Error(err),
     };
 
     match send_and_recv_oneshot(stream, UiToDaemon::GetDaemonStatus).await {
@@ -176,7 +188,8 @@ pub async fn save_and_reload(
     };
 
     let reload = match connect(&endpoint).await {
-        Err(_) => ReloadOutcome::DaemonNotRunning,
+        Err(ConnectError::NotRunning) => ReloadOutcome::DaemonNotRunning,
+        Err(ConnectError::Other(err)) => ReloadOutcome::Error(err),
         Ok(stream) => match send_and_recv_oneshot(stream, UiToDaemon::ReloadConfig).await {
             Ok(Some(DaemonToUi::ConfigReloadResult {
                 ok,
@@ -212,28 +225,23 @@ pub async fn save_and_reload(
     }
 }
 
-/// 起動中デーモンへ `RebuildIndex` をワンショット送信する。
+/// 起動中デーモンへ `RebuildIndex` をワンショット送信し、`Pong` 応答を待機する。
 pub async fn trigger_rebuild_index(endpoint: String) -> RebuildIndexOutcome {
-    let mut stream = match connect(&endpoint).await {
+    let stream = match connect(&endpoint).await {
         Ok(s) => s,
-        Err(_) => return RebuildIndexOutcome::DaemonNotRunning,
+        Err(ConnectError::NotRunning) => return RebuildIndexOutcome::DaemonNotRunning,
+        Err(ConnectError::Other(err)) => return RebuildIndexOutcome::Error(err),
     };
 
-    let send_res = tokio::time::timeout(IPC_TIMEOUT, async {
-        write_frame(&mut stream, &UiToDaemon::RebuildIndex).await?;
-        let _ = stream.shutdown().await;
-        Ok::<(), CoreError>(())
-    })
-    .await;
-
-    match send_res {
-        Ok(Ok(())) => RebuildIndexOutcome::Triggered,
-        Ok(Err(err)) => {
-            RebuildIndexOutcome::Error(format!("インデックス再構築要求の送信に失敗しました: {err}"))
-        }
-        Err(_) => RebuildIndexOutcome::Error(
-            "インデックス再構築要求の送信がタイムアウトしました".to_string(),
+    match send_and_recv_oneshot(stream, UiToDaemon::RebuildIndex).await {
+        Ok(Some(DaemonToUi::Pong)) => RebuildIndexOutcome::Triggered,
+        Ok(Some(other)) => RebuildIndexOutcome::Error(format!(
+            "デーモンから予期しない応答を受信しました: {other:?}"
+        )),
+        Ok(None) => RebuildIndexOutcome::Error(
+            "デーモンが応答を返さずに接続を閉じました".to_string(),
         ),
+        Err(err) => RebuildIndexOutcome::Error(err),
     }
 }
 
@@ -259,8 +267,35 @@ where
     .map_err(|_| "デーモンとの IPC 通信がタイムアウトしました".to_string())?
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectError {
+    NotRunning,
+    Other(String),
+}
+
+fn classify_connect_io_error(err: std::io::Error) -> ConnectError {
+    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) {
+        ConnectError::NotRunning
+    } else {
+        ConnectError::Other(format!("デーモンへの IPC 接続に失敗しました: {err}"))
+    }
+}
+
 #[cfg(windows)]
 async fn connect(
+    endpoint: &str,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, ConnectError> {
+    match tokio::time::timeout(IPC_TIMEOUT, connect_inner(endpoint)).await {
+        Ok(Ok(client)) => Ok(client),
+        Ok(Err(err)) => Err(classify_connect_io_error(err)),
+        Err(_) => Err(ConnectError::Other(
+            "デーモンへの IPC 接続がタイムアウトしました".to_string(),
+        )),
+    }
+}
+
+#[cfg(windows)]
+async fn connect_inner(
     endpoint: &str,
 ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     use tokio::net::windows::named_pipe::ClientOptions;
@@ -286,8 +321,14 @@ async fn connect(
 }
 
 #[cfg(unix)]
-async fn connect(endpoint: &str) -> std::io::Result<tokio::net::UnixStream> {
-    tokio::net::UnixStream::connect(endpoint).await
+async fn connect(endpoint: &str) -> Result<tokio::net::UnixStream, ConnectError> {
+    match tokio::time::timeout(IPC_TIMEOUT, tokio::net::UnixStream::connect(endpoint)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(err)) => Err(classify_connect_io_error(err)),
+        Err(_) => Err(ConnectError::Other(
+            "デーモンへの IPC 接続がタイムアウトしました".to_string(),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -385,5 +426,52 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn rebuild_index_oneshot_awaits_pong() {
+        let (client, mut server) = tokio::io::duplex(4096);
+
+        let server_task = tokio::spawn(async move {
+            let req = read_frame::<_, UiToDaemon>(&mut server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(req, UiToDaemon::RebuildIndex);
+            write_frame(&mut server, &DaemonToUi::Pong).await.unwrap();
+        });
+
+        let resp = send_and_recv_oneshot(client, UiToDaemon::RebuildIndex)
+            .await
+            .expect("rebuild oneshot should succeed");
+        server_task.await.unwrap();
+        assert_eq!(resp, Some(DaemonToUi::Pong));
+    }
+
+    #[test]
+    fn classifies_connect_io_errors_and_validates_toml_in_memory() {
+        assert_eq!(
+            classify_connect_io_error(std::io::Error::new(ErrorKind::NotFound, "missing")),
+            ConnectError::NotRunning
+        );
+        assert_eq!(
+            classify_connect_io_error(std::io::Error::new(
+                ErrorKind::ConnectionRefused,
+                "refused"
+            )),
+            ConnectError::NotRunning
+        );
+        assert!(matches!(
+            classify_connect_io_error(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "denied"
+            )),
+            ConnectError::Other(_)
+        ));
+
+        let cfg = Config::default();
+        assert!(is_valid_toml_document("hotkey = \"Alt+Space\"\n", &cfg));
+        assert!(is_valid_toml_document("\u{feff}# bom\nhotkey = \"Alt+Space\"\n", &cfg));
+        assert!(!is_valid_toml_document("this is [broken ===", &cfg));
     }
 }

@@ -17,16 +17,93 @@ pub enum HotkeyCapture {
     Unsupported(String),
 }
 
-/// ホットキー文字列を `HotkeySpec::parse` で即時検証し、正規化ラベルまたは日本語エラーを返す。
+/// ホットキー文字列を `HotkeySpec::parse` で即時検証し、Windows 仮想キー対応も含めて確認したうえで
+/// 正規化ラベルまたは日本語エラーを返す。
 pub fn validate_hotkey(input: &str) -> Result<String, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("ホットキーを入力してください（例: Alt+Space）".to_string());
     }
 
-    HotkeySpec::parse(trimmed)
-        .map(|spec| spec.display_label())
-        .map_err(|err| format!("無効なホットキー形式です: {err}"))
+    let spec = HotkeySpec::parse(trimmed)
+        .map_err(|err| format!("無効なホットキー形式です: {err}"))?;
+
+    if !is_supported_key_name(&spec.key) {
+        return Err(format!(
+            "未対応のキー名です (`{}`): 英数字・F1〜F24・Space・Muhenkan 等を指定してください",
+            spec.key
+        ));
+    }
+
+    Ok(spec.display_label())
+}
+
+/// `HotkeySpec.key` が Windows `spec_to_vk` で受理可能なキー名かを検証する。
+pub fn is_supported_key_name(key: &str) -> bool {
+    if key.len() == 1 {
+        let b = key.as_bytes()[0];
+        if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            return true;
+        }
+    }
+
+    if is_function_key_name(key) {
+        return true;
+    }
+
+    matches!(
+        key,
+        "Space"
+            | "Enter"
+            | "Escape"
+            | "Tab"
+            | "Backspace"
+            | "Delete"
+            | "Insert"
+            | "Home"
+            | "End"
+            | "PageUp"
+            | "PageDown"
+            | "Up"
+            | "Down"
+            | "Left"
+            | "Right"
+            | "Muhenkan"
+            | "Henkan"
+            | "Kana"
+            | "Pause"
+            | "PrintScreen"
+            | "="
+            | "-"
+            | ","
+            | "."
+            | "/"
+            | "\\"
+            | ";"
+            | "'"
+            | "`"
+            | "["
+            | "]"
+    )
+}
+
+fn is_function_key_name(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix('F') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    rest.parse::<u8>()
+        .map(|num| (1..=24).contains(&num))
+        .unwrap_or(false)
+}
+
+fn is_standalone_recordable_key(key: &str) -> bool {
+    matches!(
+        key,
+        "Muhenkan" | "Henkan" | "Kana" | "Pause" | "PrintScreen"
+    ) || is_function_key_name(key)
 }
 
 /// Iced の `KeyPressed` イベント（`key`, `modifiers`）を `HotkeySpec` 形式文字列へ変換する。
@@ -60,6 +137,14 @@ pub fn key_event_to_hotkey(key: &Key, modifiers: Modifiers) -> HotkeyCapture {
         Key::Unidentified => return HotkeyCapture::Ignored,
     };
 
+    let has_modifier =
+        modifiers.control() || modifiers.alt() || modifiers.shift() || modifiers.logo();
+    if !has_modifier && !is_standalone_recordable_key(&primary) {
+        return HotkeyCapture::Unsupported(format!(
+            "`{primary}` は単体で録音できません。Ctrl / Alt / Shift / Win と組み合わせて押してください"
+        ));
+    }
+
     let mut parts: Vec<&str> = Vec::with_capacity(5);
     if modifiers.control() {
         parts.push("Ctrl");
@@ -77,7 +162,13 @@ pub fn key_event_to_hotkey(key: &Key, modifiers: Modifiers) -> HotkeyCapture {
 
     let raw = parts.join("+");
     match HotkeySpec::parse(&raw) {
-        Ok(spec) => HotkeyCapture::Captured(spec.display_label()),
+        Ok(spec) if is_supported_key_name(&spec.key) => {
+            HotkeyCapture::Captured(spec.display_label())
+        }
+        Ok(spec) => HotkeyCapture::Unsupported(format!(
+            "未対応のキー名です (`{}`)",
+            spec.key
+        )),
         Err(err) => HotkeyCapture::Unsupported(format!("ホットキーの変換に失敗しました: {err}")),
     }
 }
@@ -183,6 +274,8 @@ fn character_key_to_token(raw: &str) -> Option<String> {
         ';' => Some(";".to_string()),
         '\'' => Some("'".to_string()),
         '`' => Some("`".to_string()),
+        '[' => Some("[".to_string()),
+        ']' => Some("]".to_string()),
         _ => None,
     }
 }
@@ -272,13 +365,81 @@ mod tests {
             key_event_to_hotkey(&Key::Named(Named::ArrowUp), Modifiers::CTRL),
             HotkeyCapture::Captured("Ctrl+Up".to_string())
         );
+        assert_eq!(
+            key_event_to_hotkey(&Key::Character("[".into()), Modifiers::CTRL),
+            HotkeyCapture::Captured("Ctrl+[".to_string())
+        );
+        assert_eq!(
+            key_event_to_hotkey(&Key::Character("]".into()), Modifiers::ALT),
+            HotkeyCapture::Captured("Alt+]".to_string())
+        );
         assert!(matches!(
             key_event_to_hotkey(&Key::Character("あ".into()), Modifiers::empty()),
             HotkeyCapture::Unsupported(_)
         ));
 
         assert_eq!(validate_hotkey("alt+nonconvert").unwrap(), "Alt+Muhenkan");
+        assert_eq!(validate_hotkey("Ctrl+[").unwrap(), "Ctrl+[");
+        assert_eq!(validate_hotkey("Alt+]").unwrap(), "Alt+]");
+        assert_eq!(validate_hotkey("F24").unwrap(), "F24");
         assert!(validate_hotkey("").is_err());
         assert!(validate_hotkey("Ctrl+Alt").is_err());
+        assert!(validate_hotkey("Ctrl+FooBar").is_err());
+        assert!(validate_hotkey("F99").is_err());
+        assert!(validate_hotkey("F0").is_err());
+        assert!(validate_hotkey("F01").is_err());
+        assert!(validate_hotkey("Alt+あ").is_err());
+    }
+
+    #[test]
+    fn enforces_modifiers_for_regular_keys_but_allows_special_standalone_keys() {
+        // 単体録音が許可される特殊キー
+        assert_eq!(
+            key_event_to_hotkey(&Key::Named(Named::NonConvert), Modifiers::empty()),
+            HotkeyCapture::Captured("Muhenkan".to_string())
+        );
+        assert_eq!(
+            key_event_to_hotkey(&Key::Named(Named::Convert), Modifiers::empty()),
+            HotkeyCapture::Captured("Henkan".to_string())
+        );
+        assert_eq!(
+            key_event_to_hotkey(&Key::Named(Named::KanaMode), Modifiers::empty()),
+            HotkeyCapture::Captured("Kana".to_string())
+        );
+        assert_eq!(
+            key_event_to_hotkey(&Key::Named(Named::F1), Modifiers::empty()),
+            HotkeyCapture::Captured("F1".to_string())
+        );
+        assert_eq!(
+            key_event_to_hotkey(&Key::Named(Named::F24), Modifiers::empty()),
+            HotkeyCapture::Captured("F24".to_string())
+        );
+        assert_eq!(
+            key_event_to_hotkey(&Key::Named(Named::Pause), Modifiers::empty()),
+            HotkeyCapture::Captured("Pause".to_string())
+        );
+        assert_eq!(
+            key_event_to_hotkey(&Key::Named(Named::PrintScreen), Modifiers::empty()),
+            HotkeyCapture::Captured("PrintScreen".to_string())
+        );
+
+        // 修飾キーなしの通常文字・Space・Enter・Backspace 等は拒否して案内
+        for key in [
+            Key::Character("a".into()),
+            Key::Character("1".into()),
+            Key::Character("[".into()),
+            Key::Named(Named::Space),
+            Key::Named(Named::Enter),
+            Key::Named(Named::Backspace),
+            Key::Named(Named::Tab),
+        ] {
+            assert!(
+                matches!(
+                    key_event_to_hotkey(&key, Modifiers::empty()),
+                    HotkeyCapture::Unsupported(_)
+                ),
+                "expected Unsupported for standalone key: {key:?}"
+            );
+        }
     }
 }

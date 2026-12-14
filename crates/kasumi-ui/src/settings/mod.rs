@@ -7,6 +7,7 @@ pub mod ipc;
 pub mod state;
 pub mod view;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use iced::{event, keyboard, window, Element, Event, Size, Subscription, Task, Theme};
@@ -18,7 +19,8 @@ use crate::settings::ipc::{
     DaemonStatusOutcome, RebuildIndexOutcome, ReloadOutcome, SaveAndReloadOutcome,
 };
 use crate::settings::state::{
-    KeyValueRow, MemoryPreset, SettingsCategory, SettingsForm, StatusNotice, WebUrlPreset,
+    scan_dir_exists, KeyValueRow, MemoryPreset, SettingsCategory, SettingsForm, StatusNotice,
+    WebUrlPreset,
 };
 use crate::theme;
 
@@ -55,6 +57,7 @@ pub enum Message {
     PickScanDirFolder,
     FolderPicked(Result<Option<PathBuf>, String>),
     RemoveScanDir(usize),
+    ScanDirsChecked(Vec<(String, bool)>),
     NewExcludedAppInputChanged(String),
     AddExcludedApp,
     RemoveExcludedApp(usize),
@@ -89,6 +92,8 @@ pub enum Message {
     SaveFinished {
         outcome: SaveAndReloadOutcome,
         close_after_save: bool,
+        snapshot: SettingsForm,
+        normalized_saved: SettingsForm,
     },
     DaemonStatusLoaded(DaemonStatusOutcome),
     CloseRequested(window::Id),
@@ -106,6 +111,7 @@ pub struct SettingsApp {
     pub(crate) new_scan_dir_input: String,
     pub(crate) new_excluded_app_input: String,
     pub(crate) new_pinned_app_input: String,
+    pub(crate) scan_dir_exists: HashMap<String, bool>,
     pub(crate) recording_hotkey: bool,
     pub(crate) hotkey_capture_error: Option<String>,
     pub(crate) daemon_connected: Option<bool>,
@@ -115,6 +121,7 @@ pub struct SettingsApp {
     pub(crate) status: StatusNotice,
     pub(crate) confirm_close: bool,
     pub(crate) pending_close_window: Option<window::Id>,
+    pub(crate) pending_close_after_save: bool,
     pub(crate) saving: bool,
     pub(crate) rebuilding_index: bool,
     pub(crate) picking_folder: bool,
@@ -126,6 +133,7 @@ impl SettingsApp {
         let resolved_path = config_path.unwrap_or_else(kasumi_core::config_path);
         let (cfg, load_warning) = kasumi_core::load_config_lenient(Some(&resolved_path));
         let form = SettingsForm::from_config(&cfg);
+        let initial_scan_dirs = form.extra_scan_dirs.clone();
         let endpoint = kasumi_core::ipc_endpoint();
         let system_is_light = kasumi_platform::default_window_helper()
             .is_system_light_theme()
@@ -145,6 +153,7 @@ impl SettingsApp {
             new_scan_dir_input: String::new(),
             new_excluded_app_input: String::new(),
             new_pinned_app_input: String::new(),
+            scan_dir_exists: HashMap::new(),
             recording_hotkey: false,
             hotkey_capture_error: None,
             daemon_connected: None,
@@ -154,18 +163,20 @@ impl SettingsApp {
             status,
             confirm_close: false,
             pending_close_window: None,
+            pending_close_after_save: false,
             saving: false,
             rebuilding_index: false,
             picking_folder: false,
             system_is_light,
         };
 
-        let init_task = Task::perform(
+        let daemon_task = Task::perform(
             ipc::fetch_daemon_status(endpoint),
             Message::DaemonStatusLoaded,
         );
+        let scan_task = check_scan_dirs_task(initial_scan_dirs);
 
-        (app, init_task)
+        (app, Task::batch([daemon_task, scan_task]))
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
@@ -178,6 +189,17 @@ impl SettingsApp {
             ThemePreference::Light => true,
             ThemePreference::System => self.system_is_light,
         }
+    }
+
+    fn clear_transient_status(&mut self) {
+        if matches!(self.status, StatusNotice::Success(_) | StatusNotice::Info(_)) {
+            self.status = StatusNotice::None;
+        }
+    }
+
+    fn mark_form_edited(&mut self) {
+        self.confirm_close = false;
+        self.clear_transient_status();
     }
 
     fn theme(&self) -> Theme {
@@ -214,14 +236,14 @@ impl SettingsApp {
             Message::HotkeyChanged(val) => {
                 self.form.hotkey = val;
                 self.hotkey_capture_error = None;
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::ApplyHotkeyPreset(preset) => {
                 self.form.hotkey = preset.to_string();
                 self.recording_hotkey = false;
                 self.hotkey_capture_error = None;
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::ToggleRecordHotkey => {
@@ -238,7 +260,7 @@ impl SettingsApp {
                         self.form.hotkey = label;
                         self.recording_hotkey = false;
                         self.hotkey_capture_error = None;
-                        self.confirm_close = false;
+                        self.mark_form_edited();
                     }
                     HotkeyCapture::Cancelled => {
                         self.recording_hotkey = false;
@@ -253,49 +275,54 @@ impl SettingsApp {
             }
             Message::AutostartToggled(v) => {
                 self.form.autostart = v;
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::CheckUpdatesToggled(v) => {
                 self.form.check_updates = v;
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::ResetImeToggled(v) => {
                 self.form.reset_ime_on_show = v;
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::ApplyMemoryPreset(preset) => {
                 self.form.apply_memory_preset(preset);
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::UiTrimInputChanged(val) => {
                 self.form.ui_trim_after_secs_input = val;
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::UiIdleInputChanged(val) => {
                 self.form.ui_idle_timeout_secs_input = val;
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
 
             // --- カテゴリ 2: 外観・表示 ---
             Message::ThemeSelected(pref) => {
                 self.form.theme = pref;
-                self.confirm_close = false;
+                if pref == ThemePreference::System {
+                    self.system_is_light = kasumi_platform::default_window_helper()
+                        .is_system_light_theme()
+                        .unwrap_or(false);
+                }
+                self.mark_form_edited();
                 Task::none()
             }
             Message::MonitorPolicySelected(policy) => {
                 self.form.monitor_policy = policy;
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::MaxResultsChanged(v) => {
                 self.form.max_results = (v as usize).clamp(1, 100);
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
 
@@ -306,11 +333,20 @@ impl SettingsApp {
             }
             Message::AddScanDirManual => {
                 let raw = self.new_scan_dir_input.clone();
-                if self.form.add_scan_dir(&raw) {
-                    self.new_scan_dir_input.clear();
-                    self.confirm_close = false;
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    return Task::none();
                 }
-                Task::none()
+                if self.form.add_scan_dir(&trimmed) {
+                    self.new_scan_dir_input.clear();
+                    self.scan_dir_exists.remove(&trimmed);
+                    self.mark_form_edited();
+                    check_scan_dirs_task(vec![trimmed])
+                } else {
+                    self.status =
+                        StatusNotice::Info(format!("`{trimmed}` はすでに登録されています"));
+                    Task::none()
+                }
             }
             Message::PickScanDirFolder => {
                 if self.picking_folder {
@@ -335,8 +371,17 @@ impl SettingsApp {
                 match res {
                     Ok(Some(path)) => {
                         let s = path.to_string_lossy().into_owned();
-                        if self.form.add_scan_dir(&s) {
-                            self.confirm_close = false;
+                        let trimmed = s.trim().to_string();
+                        if !trimmed.is_empty() {
+                            if self.form.add_scan_dir(&trimmed) {
+                                self.scan_dir_exists.remove(&trimmed);
+                                self.mark_form_edited();
+                                return check_scan_dirs_task(vec![trimmed]);
+                            } else {
+                                self.status = StatusNotice::Info(format!(
+                                    "`{trimmed}` はすでに登録されています"
+                                ));
+                            }
                         }
                     }
                     Ok(None) => {}
@@ -350,8 +395,17 @@ impl SettingsApp {
             }
             Message::RemoveScanDir(idx) => {
                 if idx < self.form.extra_scan_dirs.len() {
-                    self.form.extra_scan_dirs.remove(idx);
-                    self.confirm_close = false;
+                    let removed = self.form.extra_scan_dirs.remove(idx);
+                    self.scan_dir_exists.remove(&removed);
+                    self.mark_form_edited();
+                }
+                Task::none()
+            }
+            Message::ScanDirsChecked(results) => {
+                for (dir, exists) in results {
+                    if self.form.extra_scan_dirs.contains(&dir) {
+                        self.scan_dir_exists.insert(dir, exists);
+                    }
                 }
                 Task::none()
             }
@@ -361,16 +415,23 @@ impl SettingsApp {
             }
             Message::AddExcludedApp => {
                 let raw = self.new_excluded_app_input.clone();
-                if self.form.add_excluded_app(&raw) {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Task::none();
+                }
+                if self.form.add_excluded_app(trimmed) {
                     self.new_excluded_app_input.clear();
-                    self.confirm_close = false;
+                    self.mark_form_edited();
+                } else {
+                    self.status =
+                        StatusNotice::Info(format!("`{trimmed}` はすでに登録されています"));
                 }
                 Task::none()
             }
             Message::RemoveExcludedApp(idx) => {
                 if idx < self.form.excluded_apps.len() {
                     self.form.excluded_apps.remove(idx);
-                    self.confirm_close = false;
+                    self.mark_form_edited();
                 }
                 Task::none()
             }
@@ -380,26 +441,33 @@ impl SettingsApp {
             }
             Message::AddPinnedApp => {
                 let raw = self.new_pinned_app_input.clone();
-                if self.form.add_pinned_app(&raw) {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Task::none();
+                }
+                if self.form.add_pinned_app(trimmed) {
                     self.new_pinned_app_input.clear();
-                    self.confirm_close = false;
+                    self.mark_form_edited();
+                } else {
+                    self.status =
+                        StatusNotice::Info(format!("`{trimmed}` はすでに登録されています"));
                 }
                 Task::none()
             }
             Message::MovePinnedUp(idx) => {
                 self.form.move_pinned_up(idx);
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::MovePinnedDown(idx) => {
                 self.form.move_pinned_down(idx);
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::RemovePinnedApp(idx) => {
                 if idx < self.form.pinned_apps.len() {
                     self.form.pinned_apps.remove(idx);
-                    self.confirm_close = false;
+                    self.mark_form_edited();
                 }
                 Task::none()
             }
@@ -440,27 +508,27 @@ impl SettingsApp {
             // --- カテゴリ 4: エイリアス ---
             Message::AddAliasRow => {
                 self.form.aliases.push(KeyValueRow::new("", ""));
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::AliasKeyChanged(idx, val) => {
                 if let Some(row) = self.form.aliases.get_mut(idx) {
                     row.key = val;
-                    self.confirm_close = false;
+                    self.mark_form_edited();
                 }
                 Task::none()
             }
             Message::AliasValueChanged(idx, val) => {
                 if let Some(row) = self.form.aliases.get_mut(idx) {
                     row.value = val;
-                    self.confirm_close = false;
+                    self.mark_form_edited();
                 }
                 Task::none()
             }
             Message::RemoveAliasRow(idx) => {
                 if idx < self.form.aliases.len() {
                     self.form.aliases.remove(idx);
-                    self.confirm_close = false;
+                    self.mark_form_edited();
                 }
                 Task::none()
             }
@@ -468,42 +536,42 @@ impl SettingsApp {
             // --- カテゴリ 5: Web 検索 ---
             Message::WebFallbackToggled(v) => {
                 self.form.web_fallback = v;
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::DefaultWebUrlChanged(val) => {
                 self.form.default_web_url = val;
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::ApplyWebUrlPreset(preset) => {
                 self.form.apply_web_url_preset(preset);
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::AddWebEngineRow => {
                 self.form.web_engines.push(KeyValueRow::new("", ""));
-                self.confirm_close = false;
+                self.mark_form_edited();
                 Task::none()
             }
             Message::WebEngineKeyChanged(idx, val) => {
                 if let Some(row) = self.form.web_engines.get_mut(idx) {
                     row.key = val;
-                    self.confirm_close = false;
+                    self.mark_form_edited();
                 }
                 Task::none()
             }
             Message::WebEngineValueChanged(idx, val) => {
                 if let Some(row) = self.form.web_engines.get_mut(idx) {
                     row.value = val;
-                    self.confirm_close = false;
+                    self.mark_form_edited();
                 }
                 Task::none()
             }
             Message::RemoveWebEngineRow(idx) => {
                 if idx < self.form.web_engines.len() {
                     self.form.web_engines.remove(idx);
-                    self.confirm_close = false;
+                    self.mark_form_edited();
                 }
                 Task::none()
             }
@@ -533,20 +601,30 @@ impl SettingsApp {
             }
             Message::ResetChanges => {
                 self.form = self.saved_form.clone();
+                self.new_scan_dir_input.clear();
+                self.new_excluded_app_input.clear();
+                self.new_pinned_app_input.clear();
+                self.scan_dir_exists.clear();
                 self.recording_hotkey = false;
                 self.hotkey_capture_error = None;
                 self.confirm_close = false;
                 self.status = StatusNotice::Info("未保存の変更を元に戻しました".to_string());
-                Task::none()
+                check_scan_dirs_task(self.form.extra_scan_dirs.clone())
             }
             Message::ApplySave => self.start_save(false),
             Message::SaveAndClose => self.start_save(true),
             Message::SaveFinished {
                 outcome,
                 close_after_save,
+                snapshot,
+                normalized_saved,
             } => {
                 self.saving = false;
+                let close_requested =
+                    close_after_save || std::mem::take(&mut self.pending_close_after_save);
+
                 if !outcome.file_saved {
+                    self.pending_close_window = None;
                     self.status = StatusNotice::Error(
                         outcome
                             .save_error
@@ -555,14 +633,22 @@ impl SettingsApp {
                     return Task::none();
                 }
 
-                // 保存成功後はフォームの正規化済み状態を saved_form として同期
-                if let Ok(sanitized_cfg) = self.form.to_config() {
-                    let normalized_form = SettingsForm::from_config(&sanitized_cfg);
-                    self.form = normalized_form.clone();
-                    self.saved_form = normalized_form;
-                } else {
-                    self.saved_form = self.form.clone();
+                // 保存成功後は保存開始時スナップショットの正規化済み状態を saved_form へ同期する。
+                // 保存中にユーザーがフォームを追加編集していない場合のみ self.form にも正規化を反映する。
+                let edited_during_save = self.form != snapshot;
+                self.saved_form = normalized_saved.clone();
+                if !edited_during_save {
+                    self.form = normalized_saved;
                 }
+                self.scan_dir_exists
+                    .retain(|dir, _| self.form.extra_scan_dirs.contains(dir));
+                let unchecked_dirs: Vec<String> = self
+                    .form
+                    .extra_scan_dirs
+                    .iter()
+                    .filter(|dir| !self.scan_dir_exists.contains_key(dir.as_str()))
+                    .cloned()
+                    .collect();
                 self.confirm_close = false;
 
                 let backup_note = if outcome.backed_up_corrupt_file {
@@ -571,7 +657,7 @@ impl SettingsApp {
                     ""
                 };
 
-                let mut should_close = close_after_save;
+                let mut should_close = close_requested && !edited_during_save;
 
                 match outcome.reload {
                     ReloadOutcome::Applied {
@@ -587,15 +673,15 @@ impl SettingsApp {
 
                         if hotkey_conflict {
                             should_close = false;
-                            let detail = error
-                                .map(|e| format!(" ({e})"))
-                                .unwrap_or_default();
+                            let detail = error.map(|e| format!(" ({e})")).unwrap_or_default();
                             self.status = StatusNotice::Warning(format!(
                                 "設定を保存しましたが、ホットキー `{hotkey_label}` が他アプリと競合しています{detail}{backup_note}"
                             ));
                         } else if !ok {
                             should_close = false;
-                            let detail = error.unwrap_or_else(|| "デーモン反映時にエラーが発生しました".to_string());
+                            let detail = error.unwrap_or_else(|| {
+                                "デーモン反映時にエラーが発生しました".to_string()
+                            });
                             self.status = StatusNotice::Warning(format!(
                                 "設定ファイルは保存されましたが、デーモンへの反映に失敗しました: {detail}{backup_note}"
                             ));
@@ -621,9 +707,18 @@ impl SettingsApp {
                 }
 
                 if should_close {
-                    window::get_latest().and_then(window::close)
+                    if let Some(id) = self.pending_close_window.take() {
+                        window::close(id)
+                    } else {
+                        window::get_latest().and_then(window::close)
+                    }
                 } else {
-                    Task::none()
+                    if close_requested && edited_during_save {
+                        self.confirm_close = true;
+                    } else {
+                        self.pending_close_window = None;
+                    }
+                    check_scan_dirs_task(unchecked_dirs)
                 }
             }
             Message::DaemonStatusLoaded(outcome) => {
@@ -650,7 +745,13 @@ impl SettingsApp {
                 Task::none()
             }
             Message::CloseRequested(id) => {
-                if self.is_dirty() {
+                if self.saving {
+                    self.pending_close_after_save = true;
+                    self.pending_close_window = Some(id);
+                    self.status =
+                        StatusNotice::Info("保存完了後にウィンドウを閉じます...".to_string());
+                    Task::none()
+                } else if self.is_dirty() {
                     self.confirm_close = true;
                     self.pending_close_window = Some(id);
                     Task::none()
@@ -688,16 +789,24 @@ impl SettingsApp {
             }
         };
 
+        let snapshot = self.form.clone();
+        let normalized_saved = SettingsForm::from_config(&cfg);
+
         self.saving = true;
         self.status = StatusNotice::Info("設定を保存しています...".to_string());
 
         let path = self.config_path.clone();
         let endpoint = self.endpoint.clone();
         Task::perform(
-            ipc::save_and_reload(path, cfg, endpoint),
-            move |outcome| Message::SaveFinished {
+            async move {
+                let outcome = ipc::save_and_reload(path, cfg, endpoint).await;
+                (outcome, snapshot, normalized_saved)
+            },
+            move |(outcome, snapshot, normalized_saved)| Message::SaveFinished {
                 outcome,
                 close_after_save,
+                snapshot,
+                normalized_saved,
             },
         )
     }
@@ -705,6 +814,27 @@ impl SettingsApp {
     fn view(&self) -> Element<'_, Message> {
         view::view(self)
     }
+}
+
+fn check_scan_dirs_task(dirs: Vec<String>) -> Task<Message> {
+    if dirs.is_empty() {
+        return Task::none();
+    }
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                dirs.into_iter()
+                    .map(|dir| {
+                        let exists = scan_dir_exists(&dir);
+                        (dir, exists)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default()
+        },
+        Message::ScanDirsChecked,
+    )
 }
 
 /// 設定ウィンドウを起動するエントリポイント。
@@ -726,4 +856,185 @@ pub fn run(config_path: Option<PathBuf>) -> Result<(), String> {
         })
         .run_with(move || SettingsApp::new(config_path))
         .map_err(|err| format!("設定ウィンドウの起動に失敗しました: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kasumi_core::Config;
+
+    fn make_test_app() -> SettingsApp {
+        let cfg = Config::default();
+        let form = SettingsForm::from_config(&cfg);
+        SettingsApp {
+            config_path: PathBuf::from("/tmp/kasumi-test-config.toml"),
+            endpoint: "test-endpoint".to_string(),
+            active_category: SettingsCategory::General,
+            saved_form: form.clone(),
+            form,
+            new_scan_dir_input: String::new(),
+            new_excluded_app_input: String::new(),
+            new_pinned_app_input: String::new(),
+            scan_dir_exists: HashMap::new(),
+            recording_hotkey: false,
+            hotkey_capture_error: None,
+            daemon_connected: None,
+            daemon_hotkey_label: None,
+            daemon_hotkey_conflict: false,
+            daemon_is_scanning: false,
+            status: StatusNotice::None,
+            confirm_close: false,
+            pending_close_window: None,
+            pending_close_after_save: false,
+            saving: false,
+            rebuilding_index: false,
+            picking_folder: false,
+            system_is_light: false,
+        }
+    }
+
+    #[test]
+    fn save_finished_preserves_edits_made_during_save() {
+        let mut app = make_test_app();
+        // 保存開始時のフォーム（前後に空白あり → 正規化される想定）
+        app.form.hotkey = "  Ctrl+Space  ".to_string();
+        let snapshot = app.form.clone();
+        let cfg = app.form.to_config().unwrap();
+        let normalized_saved = SettingsForm::from_config(&cfg);
+        assert_eq!(normalized_saved.hotkey, "Ctrl+Space");
+
+        app.saving = true;
+        // 保存中にユーザーが追加編集を行う
+        let _ = app.update(Message::MaxResultsChanged(42));
+        assert_ne!(app.form, snapshot);
+
+        let outcome = SaveAndReloadOutcome {
+            file_saved: true,
+            backed_up_corrupt_file: false,
+            save_error: None,
+            reload: ReloadOutcome::DaemonNotRunning,
+        };
+        let _ = app.update(Message::SaveFinished {
+            outcome,
+            close_after_save: false,
+            snapshot,
+            normalized_saved: normalized_saved.clone(),
+        });
+
+        assert!(!app.saving);
+        assert_eq!(app.saved_form, normalized_saved);
+        // 保存中の編集は上書きされず保持され、未保存状態のままになる
+        assert_eq!(app.form.max_results, 42);
+        assert_eq!(app.form.hotkey, "  Ctrl+Space  ");
+        assert!(app.is_dirty());
+    }
+
+    #[test]
+    fn save_finished_applies_normalized_form_when_unedited_during_save() {
+        let mut app = make_test_app();
+        app.form.hotkey = "  Ctrl+Space  ".to_string();
+        let snapshot = app.form.clone();
+        let cfg = app.form.to_config().unwrap();
+        let normalized_saved = SettingsForm::from_config(&cfg);
+
+        app.saving = true;
+        let outcome = SaveAndReloadOutcome {
+            file_saved: true,
+            backed_up_corrupt_file: false,
+            save_error: None,
+            reload: ReloadOutcome::DaemonNotRunning,
+        };
+        let _ = app.update(Message::SaveFinished {
+            outcome,
+            close_after_save: false,
+            snapshot,
+            normalized_saved: normalized_saved.clone(),
+        });
+
+        assert_eq!(app.saved_form, normalized_saved);
+        assert_eq!(app.form, normalized_saved);
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn form_edit_clears_transient_status_but_preserves_errors_and_warnings() {
+        let mut app = make_test_app();
+        app.status = StatusNotice::Success("保存しました".to_string());
+        let _ = app.update(Message::AutostartToggled(true));
+        assert_eq!(app.status, StatusNotice::None);
+
+        app.status = StatusNotice::Info("情報".to_string());
+        let _ = app.update(Message::HotkeyChanged("Alt+K".to_string()));
+        assert_eq!(app.status, StatusNotice::None);
+
+        app.status = StatusNotice::Warning("警告".to_string());
+        let _ = app.update(Message::CheckUpdatesToggled(false));
+        assert_eq!(app.status, StatusNotice::Warning("警告".to_string()));
+
+        app.status = StatusNotice::Error("エラー".to_string());
+        let _ = app.update(Message::ResetImeToggled(false));
+        assert_eq!(app.status, StatusNotice::Error("エラー".to_string()));
+    }
+
+    #[test]
+    fn duplicate_add_notifies_info_and_reset_clears_inputs() {
+        let mut app = make_test_app();
+        app.new_scan_dir_input = "/opt/tools".to_string();
+        let _ = app.update(Message::AddScanDirManual);
+        assert_eq!(app.form.extra_scan_dirs, vec!["/opt/tools"]);
+        assert!(app.new_scan_dir_input.is_empty());
+
+        // 重複追加で StatusNotice::Info がセットされる
+        app.new_scan_dir_input = "/opt/tools".to_string();
+        let _ = app.update(Message::AddScanDirManual);
+        assert!(matches!(app.status, StatusNotice::Info(_)));
+
+        app.new_excluded_app_input = "OneDrive*".to_string();
+        let _ = app.update(Message::AddExcludedApp);
+        app.new_excluded_app_input = "OneDrive*".to_string();
+        let _ = app.update(Message::AddExcludedApp);
+        assert!(matches!(app.status, StatusNotice::Info(_)));
+
+        app.new_pinned_app_input = "Terminal".to_string();
+        let _ = app.update(Message::AddPinnedApp);
+        app.new_pinned_app_input = "Terminal".to_string();
+        let _ = app.update(Message::AddPinnedApp);
+        assert!(matches!(app.status, StatusNotice::Info(_)));
+
+        // ResetChanges で new_*_input もクリアされる
+        let _ = app.update(Message::ResetChanges);
+        assert!(app.new_scan_dir_input.is_empty());
+        assert!(app.new_excluded_app_input.is_empty());
+        assert!(app.new_pinned_app_input.is_empty());
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn scan_dir_cache_updates_and_ignores_removed_dirs() {
+        let mut app = make_test_app();
+        app.form.extra_scan_dirs = vec!["/exists".to_string(), "/removed".to_string()];
+
+        // 削除されたパスに対する遅延チェック結果は無視される
+        let _ = app.update(Message::RemoveScanDir(1));
+        let _ = app.update(Message::ScanDirsChecked(vec![
+            ("/exists".to_string(), true),
+            ("/removed".to_string(), false),
+        ]));
+
+        assert_eq!(app.scan_dir_exists.get("/exists"), Some(&true));
+        assert!(!app.scan_dir_exists.contains_key("/removed"));
+    }
+
+    #[test]
+    fn close_requested_while_saving_defers_close() {
+        let mut app = make_test_app();
+        app.saving = true;
+        let id = window::Id::unique();
+
+        let _ = app.update(Message::CloseRequested(id));
+        assert!(app.pending_close_after_save);
+        assert_eq!(app.pending_close_window, Some(id));
+        assert!(!app.confirm_close);
+        assert!(matches!(app.status, StatusNotice::Info(_)));
+    }
 }
