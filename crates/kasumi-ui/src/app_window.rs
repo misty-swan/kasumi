@@ -161,6 +161,13 @@ impl KasumiApp {
             elapsed,
         );
 
+        tracing::debug!(
+            gen,
+            ?trim_delay,
+            ?shutdown_delay,
+            "kasumi-ui: scheduled idle tasks"
+        );
+
         let mut tasks = Vec::new();
         if let Some(delay) = trim_delay {
             let (task, handle) = Task::perform(

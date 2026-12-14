@@ -220,7 +220,15 @@ impl KasumiApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let ipc_sub = ipc_client::subscription(self.endpoint.clone()).map(Message::Ipc);
-        let window_sub = window::events().map(|(id, event)| Message::WindowEvent(id, event));
+        let window_sub = event::listen_with(|ev, _status, id| match ev {
+            iced::Event::Window(
+                win_ev @ (window::Event::Opened { .. }
+                | window::Event::Focused
+                | window::Event::Unfocused
+                | window::Event::CloseRequested),
+            ) => Some(Message::WindowEvent(id, win_ev)),
+            _ => None,
+        });
         let mut subs = vec![ipc_sub, window_sub];
         if self.visible {
             subs.push(event::listen_with(|ev, status, _id| match ev {
@@ -352,8 +360,20 @@ impl KasumiApp {
                     }
                 };
                 self.window_helper.sync_window_theme(self.is_light_theme);
-                let idle_config_changed = self.ui_idle_timeout_secs != ui_idle_timeout_secs
-                    || self.ui_trim_after_secs != ui_trim_after_secs;
+                let old_trim_after_secs = self.ui_trim_after_secs;
+                let old_idle_timeout_secs = self.ui_idle_timeout_secs;
+                let idle_config_changed = old_idle_timeout_secs != ui_idle_timeout_secs
+                    || old_trim_after_secs != ui_trim_after_secs;
+                if idle_config_changed {
+                    tracing::info!(
+                        old_trim_after_secs,
+                        new_trim_after_secs = ui_trim_after_secs,
+                        old_idle_timeout_secs,
+                        new_idle_timeout_secs = ui_idle_timeout_secs,
+                        visible = self.visible,
+                        "kasumi-ui: idle config updated via ConfigUpdated"
+                    );
+                }
                 self.ui_idle_timeout_secs = ui_idle_timeout_secs;
                 self.ui_trim_after_secs = ui_trim_after_secs;
                 self.reset_ime_on_show = reset_ime_on_show;
